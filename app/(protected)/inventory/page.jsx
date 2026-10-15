@@ -28,6 +28,11 @@ import DashboardCards from "@/components/DashboardCards";
 // Single source of truth for which table each tab reads/writes. Adding a
 // new tab (e.g. "packaging") only requires a new entry here — every other
 // helper below reads from this map instead of branching on isRaw booleans.
+//
+// outCol:    the column holding outgoing stock. Finished Products renamed it
+//            to "load_bal"; Raw + Packaging still use "outgoing_bal".
+// hasReturn: Finished Products also have "return_bal". A return puts stock
+//            back, so current = beg + incoming + return - outgoing/load.
 const TAB_CONFIG = {
   raw: {
     tx: "raw_materials_transaction_log",
@@ -36,6 +41,8 @@ const TAB_CONFIG = {
     wh: "raw_materials_warehouses",
     static: "raw_materials_static",
     fk: "raw_material_id",
+    outCol: "outgoing_bal",
+    hasReturn: false,
     label: "Raw",
   },
   finished: {
@@ -45,6 +52,8 @@ const TAB_CONFIG = {
     wh: "finished_products_warehouses",
     static: "finished_products_static",
     fk: "finished_product_id",
+    outCol: "load_bal",
+    hasReturn: true,
     label: "Finished",
   },
   packaging: {
@@ -54,6 +63,8 @@ const TAB_CONFIG = {
     wh: "packaging_warehouses",
     static: "packaging_static",
     fk: "packaging_id",
+    outCol: "outgoing_bal",
+    hasReturn: false,
     label: "Packaging",
   },
 };
@@ -73,6 +84,87 @@ function histTable(tab) { return cfg(tab).hist; }
 function warehouseTable(tab) { return cfg(tab).wh; }
 function staticTable(tab) { return cfg(tab).static; }
 function fkField(tab) { return cfg(tab).fk; }
+function outCol(tab) { return cfg(tab).outCol; }
+function hasReturn(tab) { return cfg(tab).hasReturn; }
+
+// Column list for reading a tab's transaction rows.
+function txSelect(tab, lead = "inventory_id") {
+  return [lead, "incoming_bal", outCol(tab), ...(hasReturn(tab) ? ["return_bal"] : [])].join(", ");
+}
+
+// Sum still-pending transaction rows per inventory row.
+function sumPending(tab, txRows) {
+  const oc = outCol(tab);
+  const totals = {};
+  (txRows || []).forEach((r) => {
+    const id = r.inventory_id;
+    if (!totals[id]) totals[id] = { incoming: 0, outgoing: 0, returned: 0 };
+    totals[id].incoming += Number(r.incoming_bal ?? 0);
+    totals[id].outgoing += Number(r[oc] ?? 0);
+    totals[id].returned += Number(r.return_bal ?? 0);
+  });
+  return totals;
+}
+
+const NO_PENDING = { incoming: 0, outgoing: 0, returned: 0 };
+
+// Builds the display row for the table: stored balances plus any pending
+// (not-yet-finalized) transactions layered on top.
+function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById) {
+  const oc = outCol(t);
+  const withReturn = hasReturn(t);
+
+  const beg_bal = Number(row.beg_bal ?? 0);
+  const actual_bal = Number(row.actual_bal ?? 0);
+  const incoming_bal = Number(row.incoming_bal ?? 0) + tx.incoming;
+  const outgoing = Number(row[oc] ?? 0) + tx.outgoing;
+  const returned = withReturn ? Number(row.return_bal ?? 0) + tx.returned : 0;
+  const current_bal = beg_bal + incoming_bal + returned - outgoing;
+  // Loss must reflect the *live* current_bal — which already folds in
+  // pending, not-yet-finalized orders via tx.incoming/tx.outgoing/tx.returned —
+  // not the loss value stored on the row. The stored value is only
+  // ever as fresh as the last actual count or finalize, so it goes
+  // stale the moment a new pending order shifts current_bal. Recompute
+  // it here instead of trusting row.loss, so "actual - current" always
+  // matches what's actually displayed, even while pending.
+  //
+  // SIGNED convention (matches Records page + Transaction Logs):
+  //   loss < 0  -> deficit / shortage  (actual < current)
+  //   loss > 0  -> surplus             (actual > current)
+  //   loss = 0  -> no discrepancy
+  const loss = actual_bal - current_bal;
+
+  const productId = row[fkField(t)];
+  const staticId = productId ?? liveId;
+
+  return {
+    id: liveId,
+    name: row.name,
+    warehouse: row.warehouse ?? null,
+    beg_bal,
+    incoming_bal,
+    [oc]: outgoing,
+    ...(withReturn ? { return_bal: returned } : {}),
+    current_bal,
+    actual_bal,
+    loss,
+    low_stock_value: lowStockById.get(staticId) ?? DEFAULT_LOW_STOCK_VALUE,
+    _pendingIncoming: tx.incoming,
+    _pendingOutgoing: tx.outgoing,
+    _pendingReturn: tx.returned,
+    _discontinued: discontinuedIds.has(staticId),
+    raw_material_id: row.raw_material_id ?? null,
+    finished_product_id: row.finished_product_id ?? null,
+    packaging_id: row.packaging_id ?? null,
+  };
+}
+
+function sortItems(list) {
+  return list.sort((a, b) =>
+    (a.name ?? "").localeCompare(b.name ?? "", undefined, { sensitivity: "base" }) ||
+    (a.warehouse ?? "").localeCompare(b.warehouse ?? "", undefined, { sensitivity: "base" })
+  );
+}
 
 function todayLocal() {
   const d = new Date();
@@ -271,72 +363,23 @@ export default function InventoryPage() {
       if (isHistory) query = query.eq("inventory_date", chosenDate);
       const { data: invRows } = await query;
 
-      const txTotals = {};
+      let txTotals = {};
       if (!isHistory) {
         const { data: txRows } = await supabase
           .from(txTable(t))
-          .select("inventory_id, incoming_bal, outgoing_bal")
+          .select(txSelect(t))
           .is("finalized_at", null)
           .is("removed_at", null);
-        (txRows || []).forEach(({ inventory_id, incoming_bal, outgoing_bal }) => {
-          if (!txTotals[inventory_id]) txTotals[inventory_id] = { incoming: 0, outgoing: 0 };
-          txTotals[inventory_id].incoming += Number(incoming_bal ?? 0);
-          txTotals[inventory_id].outgoing += Number(outgoing_bal ?? 0);
-        });
+        txTotals = sumPending(t, txRows);
       }
 
-      const fk = fkField(t);
       const merged = (invRows || []).map((row) => {
         const liveId = isHistory ? row.inventory_id : row.id;
-        const tx = txTotals[liveId] ?? { incoming: 0, outgoing: 0 };
-        const beg_bal = Number(row.beg_bal ?? 0);
-        const actual_bal = Number(row.actual_bal ?? 0);
-        const incoming_bal = Number(row.incoming_bal ?? 0) + tx.incoming;
-        const outgoing_bal = Number(row.outgoing_bal ?? 0) + tx.outgoing;
-        const current_bal = beg_bal + incoming_bal - outgoing_bal;
-        // Loss must reflect the *live* current_bal — which already folds in
-        // pending, not-yet-finalized orders via tx.incoming/tx.outgoing —
-        // not the loss value stored on the row. The stored value is only
-        // ever as fresh as the last actual count or finalize, so it goes
-        // stale the moment a new pending order shifts current_bal. Recompute
-        // it here instead of trusting row.loss, so "actual - current" always
-        // matches what's actually displayed, even while pending.
-        //
-        // SIGNED convention (matches Records page + Transaction Logs):
-        //   loss < 0  -> deficit / shortage  (actual < current)
-        //   loss > 0  -> surplus             (actual > current)
-        //   loss = 0  -> no discrepancy
-        const loss = actual_bal - current_bal;
-
-        const productId = row[fk];
-        const staticId = productId ?? liveId;
-        const isDiscontinued = discontinuedIds.has(staticId);
-        const low_stock_value = lowStockById.get(staticId) ?? DEFAULT_LOW_STOCK_VALUE;
-
-        return {
-          id: liveId,
-          name: row.name,
-          warehouse: row.warehouse ?? null,
-          beg_bal,
-          incoming_bal,
-          outgoing_bal,
-          current_bal,
-          actual_bal,
-          loss,
-          low_stock_value,
-          _pendingIncoming: tx.incoming,
-          _pendingOutgoing: tx.outgoing,
-          _discontinued: isDiscontinued,
-          raw_material_id: row.raw_material_id ?? null,
-          finished_product_id: row.finished_product_id ?? null,
-          packaging_id: row.packaging_id ?? null,
-        };
+        const tx = txTotals[liveId] ?? NO_PENDING;
+        return buildItem(t, row, liveId, tx, discontinuedIds, lowStockById);
       });
 
-      merged.sort((a, b) =>
-        (a.name ?? "").localeCompare(b.name ?? "", undefined, { sensitivity: "base" }) ||
-        (a.warehouse ?? "").localeCompare(b.warehouse ?? "", undefined, { sensitivity: "base" })
-      );
+      sortItems(merged);
 
       setItems(merged);
       setUsingOffline(false);
@@ -487,52 +530,17 @@ export default function InventoryPage() {
         supabase.from(invTable(t)).select("*"),
         supabase
           .from(txTable(t))
-          .select("inventory_id, incoming_bal, outgoing_bal")
+          .select(txSelect(t))
           .is("finalized_at", null)
           .is("removed_at", null),
       ]);
-      const txTotals = {};
-      (txRows || []).forEach(({ inventory_id, incoming_bal, outgoing_bal }) => {
-        if (!txTotals[inventory_id]) txTotals[inventory_id] = { incoming: 0, outgoing: 0 };
-        txTotals[inventory_id].incoming += Number(incoming_bal ?? 0);
-        txTotals[inventory_id].outgoing += Number(outgoing_bal ?? 0);
-      });
-      const fk = fkField(t);
-      const merged = (invRows || []).map((row) => {
-        const tx = txTotals[row.id] ?? { incoming: 0, outgoing: 0 };
-        const beg_bal = Number(row.beg_bal ?? 0);
-        const actual_bal = Number(row.actual_bal ?? 0);
-        const incoming_bal = Number(row.incoming_bal ?? 0) + tx.incoming;
-        const outgoing_bal = Number(row.outgoing_bal ?? 0) + tx.outgoing;
-        const current_bal = beg_bal + incoming_bal - outgoing_bal;
-        // Same live recompute as loadData — see comment there for why we
-        // don't just read row.loss. Signed convention (actual - current).
-        const loss = actual_bal - current_bal;
-        const productId = row[fk];
-        const staticId = productId ?? row.id;
-        return {
-          id: row.id,
-          name: row.name,
-          warehouse: row.warehouse ?? null,
-          beg_bal,
-          incoming_bal,
-          outgoing_bal,
-          current_bal,
-          actual_bal,
-          loss,
-          low_stock_value: lowStockById.get(staticId) ?? DEFAULT_LOW_STOCK_VALUE,
-          _pendingIncoming: tx.incoming,
-          _pendingOutgoing: tx.outgoing,
-          _discontinued: discontinuedIds.has(staticId),
-          raw_material_id: row.raw_material_id ?? null,
-          finished_product_id: row.finished_product_id ?? null,
-          packaging_id: row.packaging_id ?? null,
-        };
-      });
-      merged.sort((a, b) =>
-        (a.name ?? "").localeCompare(b.name ?? "", undefined, { sensitivity: "base" }) ||
-        (a.warehouse ?? "").localeCompare(b.warehouse ?? "", undefined, { sensitivity: "base" })
+      const txTotals = sumPending(t, txRows);
+      // Same live recompute as loadData — see buildItem for why we don't
+      // just read row.loss. Signed convention (actual - current).
+      const merged = (invRows || []).map((row) =>
+        buildItem(t, row, row.id, txTotals[row.id] ?? NO_PENDING, discontinuedIds, lowStockById)
       );
+      sortItems(merged);
       await saveInventorySnapshot(t, merged);
     } catch (e) {
       console.error("[InventoryPage] prewarmOtherTab failed:", e);
@@ -611,32 +619,42 @@ export default function InventoryPage() {
         }
 
         const snapKey = t;
+        const oc = outCol(t);
         const cached = await getInventorySnapshot(snapKey);
         const revertedIds = new Set(entry.rows.map((r) => r.id));
         const merged = cached.map((item) => {
           if (!revertedIds.has(item.id)) return item;
-          const s = sanitizeInventoryRow(entry.rows.find((r) => r.id === item.id));
+          // Read the stored (pre-change) values straight off the snapshot
+          // row so the right columns are used for this tab (load_bal +
+          // return_bal on Finished, outgoing_bal elsewhere).
+          const stored = entry.rows.find((r) => r.id === item.id);
           const pendingIn = Number(item._pendingIncoming ?? 0);
           const pendingOut = Number(item._pendingOutgoing ?? 0);
-          const incoming_bal = s.incoming_bal + pendingIn;
-          const outgoing_bal = s.outgoing_bal + pendingOut;
-          const current_bal = s.beg_bal + incoming_bal - outgoing_bal;
+          const pendingRet = Number(item._pendingReturn ?? 0);
+
+          const beg_bal = Number(stored.beg_bal ?? 0);
+          const incoming_bal = Number(stored.incoming_bal ?? 0) + pendingIn;
+          const outgoing = Number(stored[oc] ?? 0) + pendingOut;
+          const returned = hasReturn(t) ? Number(stored.return_bal ?? 0) + pendingRet : 0;
+          const current_bal = beg_bal + incoming_bal + returned - outgoing;
           // Recompute live, same as loadData/prewarmOtherTab, instead of
-          // trusting s.loss (the snapshot's stored loss), which predates
+          // trusting the snapshot's stored loss, which predates
           // whatever pending tx is still layered back on top here.
           // Signed convention (actual - current).
-          const actual_bal = s.actual_bal;
+          const actual_bal = Number(stored.actual_bal ?? 0);
           const loss = actual_bal - current_bal;
           return {
             ...item,
-            beg_bal: s.beg_bal,
+            beg_bal,
             incoming_bal,
-            outgoing_bal,
+            [oc]: outgoing,
+            ...(hasReturn(t) ? { return_bal: returned } : {}),
             current_bal,
             actual_bal,
             loss,
             _pendingIncoming: pendingIn,
             _pendingOutgoing: pendingOut,
+            _pendingReturn: pendingRet,
           };
         });
         await saveInventorySnapshot(snapKey, merged);
@@ -877,6 +895,8 @@ export default function InventoryPage() {
       return false;
     }
     const today = todayLocal();
+    const oc = outCol(t);
+    const withReturn = hasReturn(t);
 
     const { data: existing } = await supabase
       .from(histTable(t))
@@ -909,7 +929,7 @@ export default function InventoryPage() {
     try {
       const { data: txRows, error: e1 } = await supabase
         .from(txTable(t))
-        .select("id, inventory_id, incoming_bal, outgoing_bal")
+        .select(txSelect(t, "id, inventory_id"))
         .is("finalized_at", null)
         .is("removed_at", null);
       if (e1) throw e1;
@@ -920,19 +940,15 @@ export default function InventoryPage() {
       const finalizedTxIds = (txRows || []).map((r) => r.id);
       await saveCloseDaySnapshot(t, finalizedTxIds, today);
 
-      const totals = {};
-      (txRows || []).forEach(({ inventory_id, incoming_bal, outgoing_bal }) => {
-        if (!totals[inventory_id]) totals[inventory_id] = { incoming: 0, outgoing: 0 };
-        totals[inventory_id].incoming += Number(incoming_bal ?? 0);
-        totals[inventory_id].outgoing += Number(outgoing_bal ?? 0);
-      });
+      const totals = sumPending(t, txRows);
 
       const finalRows = (allInv || []).map((row) => {
         const tt = totals[row.id];
         if (!tt) return row;
         const incoming_bal = Number(row.incoming_bal ?? 0) + tt.incoming;
-        const outgoing_bal = Number(row.outgoing_bal ?? 0) + tt.outgoing;
-        const current_bal = Number(row.beg_bal ?? 0) + incoming_bal - outgoing_bal;
+        const outgoing = Number(row[oc] ?? 0) + tt.outgoing;
+        const returned = withReturn ? Number(row.return_bal ?? 0) + tt.returned : 0;
+        const current_bal = Number(row.beg_bal ?? 0) + incoming_bal + returned - outgoing;
         const actual_bal = Number(row.actual_bal ?? current_bal);
         // Signed convention (actual - current): negative = shortage,
         // positive = surplus, zero = no discrepancy. This is the value
@@ -940,7 +956,15 @@ export default function InventoryPage() {
         // downstream readers (Records page, Transaction Logs) trust this
         // column directly rather than recomputing.
         const loss = actual_bal - current_bal;
-        return { ...row, incoming_bal, outgoing_bal, current_bal, actual_bal, loss };
+        return {
+          ...row,
+          incoming_bal,
+          [oc]: outgoing,
+          ...(withReturn ? { return_bal: returned } : {}),
+          current_bal,
+          actual_bal,
+          loss,
+        };
       });
 
       const { error: e3 } = await supabase
@@ -955,7 +979,8 @@ export default function InventoryPage() {
         warehouse: row.warehouse,
         beg_bal: row.beg_bal,
         incoming_bal: row.incoming_bal,
-        outgoing_bal: row.outgoing_bal,
+        [oc]: row[oc],
+        ...(withReturn ? { return_bal: row.return_bal ?? 0 } : {}),
         current_bal: row.current_bal,
         actual_bal: row.actual_bal,
         loss: row.loss,
@@ -980,7 +1005,8 @@ export default function InventoryPage() {
         warehouse: row.warehouse,
         beg_bal: row.actual_bal,
         incoming_bal: 0,
-        outgoing_bal: 0,
+        [oc]: 0,
+        ...(withReturn ? { return_bal: 0 } : {}),
         current_bal: row.actual_bal,
         actual_bal: row.actual_bal,
         loss: row.loss,
@@ -1250,6 +1276,7 @@ export default function InventoryPage() {
           onSelect={handleSelectItem}
           isFinalized={alreadyFinalized && date === ""}
           warehouseFilter={warehouseFilter}
+          tab={tab}
         />
       </div>
 

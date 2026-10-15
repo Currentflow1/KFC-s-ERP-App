@@ -7,16 +7,26 @@ import { enqueueOp, flushOutbox, OP_PENDING, OP_REJECTED } from "@/lib/outbox";
 import { getCache, setCache } from "@/lib/sync";
 
 const PRODUCT_TYPE = { RAW: "raw", FINISHED: "finished", PACKAGING: "packaging" };
-const STOCK_TYPE   = { INCOMING: "incoming", OUTGOING: "outgoing" };
+// OUTGOING is shown as "Load" and RETURN is available for Finished Products only.
+const STOCK_TYPE   = { INCOMING: "incoming", OUTGOING: "outgoing", RETURN: "return" };
+
+// Must match business_today() in the database. Use this same helper anywhere
+// else in the app that decides "which business day is it" (e.g. the Inventory
+// page's Finalize Day) so the client and the server never disagree.
+const BUSINESS_TZ = "Asia/Manila";
 
 // Single source of truth for which tables + supplier requirement each
 // product type uses. Packaging mirrors Raw Materials (supplier required
 // on incoming stock); Finished Products has no supplier.
+// Finished Products also uses a single "Agent" instead of the
+// Monitoring / Representative / Staff trio (see `isFinished` below).
 const TAB_CONFIG = {
   raw: {
     tx:   "raw_materials_transaction_log",
     inv:  "raw_materials_inventory",
     hist: "raw_materials_inventory_history",
+    outCol: "outgoing_bal",
+    hasReturn: false,
     hasSupplier: true,
     label: "Raw Materials",
   },
@@ -24,6 +34,8 @@ const TAB_CONFIG = {
     tx:   "finished_products_transaction_log",
     inv:  "finished_products_inventory",
     hist: "finished_products_inventory_history",
+    outCol: "load_bal",
+    hasReturn: true,
     hasSupplier: false,
     label: "Finished Products",
   },
@@ -31,6 +43,8 @@ const TAB_CONFIG = {
     tx:   "packaging_transaction_log",
     inv:  "packaging_inventory",
     hist: "packaging_inventory_history",
+    outCol: "outgoing_bal",
+    hasReturn: false,
     hasSupplier: true,
     label: "Packaging",
   },
@@ -45,38 +59,76 @@ function emptyForm() {
     monitoring_employee: "",
     representative_employee: "",
     staff_employee: "",
+    agent_employee: "",
     supplier_name: "",
     warehouse: "",
     product_name: "",
-    incoming_bal: "",
-    outgoing_bal: "",
+    qty: "",
   };
 }
 
+// FIX: previously used the browser's local date, which could disagree with the
+// server's business date. Now pinned to the business timezone (YYYY-MM-DD).
 function todayLocal() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: BUSINESS_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+// Client-generated id so offline orders have a stable identity (React key,
+// dedupe against server rows after sync, safe deletion from the queue).
+function newId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+  });
 }
 
 // ── Offline outbox helpers ────────────────────────────────────────────────
 // Orders that were added offline and are still waiting in the outbox.
+// Each queued order remembers which outbox op / which tx_log slot it came
+// from, so it can be removed precisely even if it has no id (older queue
+// entries) and without touching other orders in the same op.
 async function getQueuedOrders(txTable) {
   try {
     const ops = await db.outbox.where("status").anyOf(OP_PENDING, OP_REJECTED).sortBy("id");
     return ops
       .filter((op) => op.payload?.tx_table === txTable)
       .flatMap((op) =>
-        (op.payload.tx_logs ?? [])
-          .filter((t) => t.transaction_source === "ordered")
-          .map((t) => ({ ...t, _queued: true, _opStatus: op.status, _opError: op.last_error }))
+        (op.payload.tx_logs ?? []).flatMap((t, idx) =>
+          t.transaction_source === "ordered"
+            ? [{
+                ...t,
+                id: t.id ?? `queued-${op.id}-${idx}`,
+                _queued: true,
+                _opId: op.id,
+                _txIdx: idx,
+                _opStatus: op.status,
+                _opError: op.last_error,
+              }]
+            : []
+        )
       );
   } catch { return []; }
 }
 
-async function removeQueuedOrder(txId) {
-  const ops = await db.outbox.where("status").anyOf(OP_PENDING, OP_REJECTED).toArray();
-  const op = ops.find((o) => (o.payload?.tx_logs ?? []).some((t) => t.id === txId));
-  if (op) await db.outbox.delete(op.id);
+async function removeQueuedOrder(row) {
+  if (row?._opId == null) return;
+  const op = await db.outbox.get(row._opId);
+  if (!op) return;
+  const logs = op.payload?.tx_logs ?? [];
+  const remaining = logs.filter((_, i) => i !== row._txIdx);
+  if (remaining.length === 0) {
+    await db.outbox.delete(op.id);
+  } else {
+    await db.outbox.update(op.id, { payload: { ...op.payload, tx_logs: remaining } });
+  }
 }
 
 function ConfirmModal({ message, onConfirm, onCancel }) {
@@ -251,6 +303,7 @@ export default function OrderTable() {
   const [monitoringOptions, setMonitoringOptions]         = useState([]);
   const [representativeOptions, setRepresentativeOptions] = useState([]);
   const [staffOptions, setStaffOptions]                   = useState([]);
+  const [agentOptions, setAgentOptions]                   = useState([]);
   const [supplierOptions, setSupplierOptions]             = useState([]);
 
   // Products shaped as { name, warehouse } — only active (non-discontinued) products.
@@ -259,8 +312,21 @@ export default function OrderTable() {
   const [finishedProducts, setFinishedProducts]     = useState([]);
   const [packagingProducts, setPackagingProducts]   = useState([]);
 
+  // Guards against out-of-order responses when the user switches tabs quickly.
+  const fetchSeq = useRef(0);
+
   const tabCfg       = TAB_CONFIG[productType] ?? TAB_CONFIG.raw;
   const isIncoming   = stockType === STOCK_TYPE.INCOMING;
+  const isReturn     = stockType === STOCK_TYPE.RETURN;
+  const isOutgoing   = stockType === STOCK_TYPE.OUTGOING;
+  const outCol       = tabCfg.outCol;           // "outgoing_bal" or, for finished, "load_bal"
+  // Column that holds the quantity for the selected tab
+  const qtyCol       = isIncoming ? "incoming_bal" : isReturn ? "return_bal" : outCol;
+  const isFinished   = productType === PRODUCT_TYPE.FINISHED;
+  const stockLabel   = isFinished
+    ? { incoming: "Incoming", outgoing: "Load", return: "Return" }[stockType]
+    : (isIncoming ? "Incoming" : "Outgoing");
+  const qtyLabel     = `${stockLabel} Qty`;
   const showSupplier = tabCfg.hasSupplier && isIncoming;
 
   const txTableName   = tabCfg.tx;
@@ -400,6 +466,7 @@ export default function OrderTable() {
         setMonitoringOptions(c.monitoring ?? []);
         setRepresentativeOptions(c.representative ?? []);
         setStaffOptions(c.staff ?? []);
+        setAgentOptions(c.agent ?? []);
         setSupplierOptions(c.supplier ?? []);
         setRawProducts(c.raw ?? []);
         setFinishedProducts(c.finished ?? []);
@@ -408,10 +475,11 @@ export default function OrderTable() {
       return;
     }
 
-    const [mon, rep, staff, sup, rawJunction, finJunction, pkgJunction] = await Promise.all([
+    const [mon, rep, staff, agent, sup, rawJunction, finJunction, pkgJunction] = await Promise.all([
       supabase.from("monitoring_employee").select("name"),
       supabase.from("representative_employee").select("name"),
       supabase.from("staff_employee").select("name"),
+      supabase.from("agent_employee").select("name"),
       supabase.from("suppliers").select("contact_person"),
       // Join raw_materials_warehouses → raw_materials_static, excluding discontinued
       supabase
@@ -433,6 +501,7 @@ export default function OrderTable() {
     const monitoring     = mon.data?.map((r) => r.name) ?? [];
     const representative = rep.data?.map((r) => r.name) ?? [];
     const staffNames     = staff.data?.map((r) => r.name) ?? [];
+    const agentNames     = agent.data?.map((r) => r.name) ?? [];
     const supplier       = (sup.data?.map((r) => r.contact_person) ?? []).filter((n) => n !== "N/A");
 
     // Flatten junction rows into { name, warehouse } pairs — only active products
@@ -449,13 +518,14 @@ export default function OrderTable() {
     setMonitoringOptions(monitoring);
     setRepresentativeOptions(representative);
     setStaffOptions(staffNames);
+    setAgentOptions(agentNames);
     setSupplierOptions(supplier);
     setRawProducts(raw);
     setFinishedProducts(finished);
     setPackagingProducts(packaging);
 
     setCache("orderTable:options", {
-      monitoring, representative, staff: staffNames, supplier, raw, finished, packaging,
+      monitoring, representative, staff: staffNames, agent: agentNames, supplier, raw, finished, packaging,
     });
 
     // Cache inventory ids so orders can be tied to an inventory row while offline.
@@ -473,9 +543,11 @@ export default function OrderTable() {
 
   // ── Fetch pending orders ──────────────────────────────────────────────────
   // Server rows (or the cached copy when offline) plus any orders still
-  // waiting in the local outbox.
+  // waiting in the local outbox. A sequence number discards stale responses
+  // so switching tabs quickly can't show the previous tab's rows.
 
   async function fetchRows() {
+    const seq = ++fetchSeq.current;
     setLoading(true);
     setError(null);
     try {
@@ -497,11 +569,21 @@ export default function OrderTable() {
       const queued = (await getQueuedOrders(txTableName))
         .filter((q) => !serverRows.some((r) => r.id === q.id))
         .reverse(); // newest first
+      if (seq !== fetchSeq.current) return;
       setRows([...queued, ...serverRows]);
     } catch (e) {
-      setError(e.message);
+      if (seq === fetchSeq.current) setError(e.message);
     } finally {
-      setLoading(false);
+      if (seq === fetchSeq.current) setLoading(false);
+    }
+  }
+
+  // Return only exists for Finished Products, so fall back to Incoming
+  // when switching to another product type while Return is selected.
+  function changeProductType(t) {
+    setProductType(t);
+    if (t !== PRODUCT_TYPE.FINISHED && stockType === STOCK_TYPE.RETURN) {
+      setStockType(STOCK_TYPE.INCOMING);
     }
   }
 
@@ -545,11 +627,9 @@ export default function OrderTable() {
     });
   }
 
-  // FIX #2: previously this silently took data[0] if multiple inventory
-  // rows matched the same product name + warehouse (the schema has no
-  // unique constraint on that pair). That could attach an order to the
-  // wrong physical row and desync balances everywhere downstream. Now it
-  // fails loudly instead of guessing.
+  // Fails loudly if multiple inventory rows match the same product name +
+  // warehouse (the schema has no unique constraint on that pair), instead of
+  // silently attaching the order to the wrong physical row.
   // Offline, it reads from the cached inventory id list instead.
   async function resolveInventoryId(productName, warehouse) {
     let data;
@@ -582,14 +662,17 @@ export default function OrderTable() {
     return data[0].id;
   }
 
-  // FIX #1: live stock check for outgoing orders. Mirrors the exact
-  // formula InventoryPage.js uses for current_bal — beg_bal plus stored +
-  // pending incoming, minus stored + pending outgoing — so "available"
-  // here always matches what the Inventory page will show.
+  // Live stock check for outgoing orders. Mirrors the exact formula
+  // InventoryPage.js uses for current_bal — beg_bal plus stored + pending
+  // incoming, minus stored + pending outgoing — so "available" here always
+  // matches what the Inventory page will show.
+  // NOTE: this is an advisory warning (read-then-insert), not enforcement —
+  // two users ordering at the same moment can both pass it. The user can also
+  // choose to proceed past the warning by design.
   async function getAvailableStock(inventoryId, excludeTxId = null) {
     const { data: invRow, error: invErr } = await supabase
       .from(invTableName)
-      .select("beg_bal, incoming_bal, outgoing_bal")
+      .select(["beg_bal", "incoming_bal", outCol, ...(tabCfg.hasReturn ? ["return_bal"] : [])].join(", "))
       .eq("id", inventoryId)
       .maybeSingle();
     if (invErr) throw new Error(`Stock check failed: ${invErr.message}`);
@@ -597,7 +680,7 @@ export default function OrderTable() {
 
     const { data: pendingRows, error: pendErr } = await supabase
       .from(txTableName)
-      .select("id, incoming_bal, outgoing_bal")
+      .select(["id", "incoming_bal", outCol, ...(tabCfg.hasReturn ? ["return_bal"] : [])].join(", "))
       .eq("inventory_id", inventoryId)
       .is("finalized_at", null)
       .is("removed_at", null);
@@ -607,16 +690,17 @@ export default function OrderTable() {
       .filter((r) => r.id !== excludeTxId)
       .reduce(
         (acc, r) => {
-          acc.incoming += Number(r.incoming_bal ?? 0);
-          acc.outgoing += Number(r.outgoing_bal ?? 0);
+          // Returns add stock back, like incoming.
+          acc.incoming += Number(r.incoming_bal ?? 0) + Number(r.return_bal ?? 0);
+          acc.outgoing += Number(r[outCol] ?? 0);
           return acc;
         },
         { incoming: 0, outgoing: 0 }
       );
 
     const beg      = Number(invRow.beg_bal ?? 0);
-    const incoming = Number(invRow.incoming_bal ?? 0) + pending.incoming;
-    const outgoing = Number(invRow.outgoing_bal ?? 0) + pending.outgoing;
+    const incoming = Number(invRow.incoming_bal ?? 0) + Number(invRow.return_bal ?? 0) + pending.incoming;
+    const outgoing = Number(invRow[outCol] ?? 0) + pending.outgoing;
     return beg + incoming - outgoing;
   }
 
@@ -635,34 +719,49 @@ export default function OrderTable() {
   async function handleAdd() {
     if (isFinalized) { setError("⚠️ Today is already finalized. Undo finalize to add orders."); return; }
     setError(null);
-    const qty = Number(isIncoming ? formData.incoming_bal : formData.outgoing_bal);
+    const qty = Number(formData.qty);
 
-    if (!formData.warehouse)                              { setError("Select a warehouse."); return; }
-    if (!formData.monitoring_employee)                    { setError("Select a monitoring employee."); return; }
-    if (!isIncoming && !formData.representative_employee) { setError("Select a representative employee."); return; }
-    if (showSupplier && !formData.supplier_name)          { setError("Select a supplier."); return; }
-    if (!formData.product_name)                           { setError("Select a product."); return; }
-    if (!qty || qty <= 0)                                 { setError("Enter a valid quantity."); return; }
+    if (!formData.warehouse) { setError("Select a warehouse."); return; }
+    if (isFinished) {
+      if (!formData.agent_employee) { setError("Select an agent."); return; }
+    } else {
+      if (!formData.monitoring_employee)                    { setError("Select a monitoring employee."); return; }
+      if (!isIncoming && !formData.representative_employee) { setError("Select a representative employee."); return; }
+    }
+    if (showSupplier && !formData.supplier_name) { setError("Select a supplier."); return; }
+    if (!formData.product_name)                  { setError("Select a product."); return; }
+    if (!qty || qty <= 0)                        { setError("Enter a valid quantity."); return; }
 
     setSaving(true);
     try {
       const inventory_id = await resolveInventoryId(formData.product_name, formData.warehouse);
 
       // The stock check needs the server, so it only runs when online.
-      if (!isIncoming && isOnline()) {
+      if (isOutgoing && isOnline()) {
         const ok = await confirmOutgoingWithinStock(inventory_id, qty, formData.product_name);
         if (!ok) { setSaving(false); return; }
       }
 
       const payload = {
         inventory_id,
-        monitoring_employee:      formData.monitoring_employee,
-        representative_employee:  isIncoming ? null : formData.representative_employee,
-        staff_employee:           isIncoming ? null : (formData.staff_employee || null),
+        // Finished Products: a single agent. Everything else: the usual trio.
+        ...(isFinished
+          ? {
+              monitoring_employee:     null,
+              representative_employee: null,
+              staff_employee:          null,
+              agent_employee:          formData.agent_employee,
+            }
+          : {
+              monitoring_employee:     formData.monitoring_employee,
+              representative_employee: isIncoming ? null : formData.representative_employee,
+              staff_employee:          isIncoming ? null : (formData.staff_employee || null),
+            }),
         product_name:             formData.product_name,
         warehouse:                formData.warehouse,
         incoming_bal:             isIncoming ? qty : 0,
-        outgoing_bal:             isIncoming ? 0 : qty,
+        [outCol]:                 isOutgoing ? qty : 0,
+        ...(tabCfg.hasReturn ? { return_bal: isReturn ? qty : 0 } : {}),
         transaction_source:       "ordered",
         transaction_type:         "stock_movement",
         created_by:               userId,
@@ -677,9 +776,11 @@ export default function OrderTable() {
         showSuccess("Order added.");
       } else {
         // Offline: queue it in the outbox. It syncs in order when we reconnect.
+        // FIX: give the queued order a client-generated id so it has a stable
+        // identity for rendering, dedupe after sync, and deletion.
         await enqueueOp({
           tab: productType,
-          txLogs: [{ ...payload, created_at: new Date().toISOString() }],
+          txLogs: [{ ...payload, id: newId(), created_at: new Date().toISOString() }],
         });
         resetForm();
         await fetchRows();
@@ -701,7 +802,7 @@ export default function OrderTable() {
     setSaving(true);
     try {
       const newInventoryId = await resolveInventoryId(editData.product_name, editData.warehouse);
-      const newOutgoingQty = Number(editData.outgoing_bal ?? 0);
+      const newOutgoingQty = Number(editData[outCol] ?? 0);
 
       if (newOutgoingQty > 0) {
         // Exclude this row's own current pending amount from the
@@ -711,14 +812,19 @@ export default function OrderTable() {
       }
 
       const updatePayload = {
-        inventory_id:             newInventoryId,
-        monitoring_employee:      editData.monitoring_employee,
-        representative_employee:  editData.representative_employee ?? null,
-        staff_employee:           editData.staff_employee ?? null,
+        inventory_id: newInventoryId,
+        ...(isFinished
+          ? { agent_employee: editData.agent_employee ?? null }
+          : {
+              monitoring_employee:     editData.monitoring_employee,
+              representative_employee: editData.representative_employee ?? null,
+              staff_employee:          editData.staff_employee ?? null,
+            }),
         product_name:             editData.product_name,
         warehouse:                editData.warehouse,
         incoming_bal:             Number(editData.incoming_bal ?? 0),
-        outgoing_bal:             newOutgoingQty,
+        [outCol]:                 newOutgoingQty,
+        ...(tabCfg.hasReturn ? { return_bal: Number(editData.return_bal ?? 0) } : {}),
         ...(tabCfg.hasSupplier ? {
           supplier_name: Number(editData.incoming_bal ?? 0) > 0
             ? (editData.supplier_name || null) : null,
@@ -748,7 +854,7 @@ export default function OrderTable() {
       setDeleteTarget(null);
       setError(null);
       try {
-        await removeQueuedOrder(id);
+        await removeQueuedOrder(target);
         await fetchRows();
         showSuccess("Queued order removed.");
       } catch (e) { setError(e.message); }
@@ -782,7 +888,7 @@ export default function OrderTable() {
   function handleEditChange(field, value) { setEditData((prev) => ({ ...prev, [field]: value })); }
 
   const filteredRows = rows
-    .filter((r) => isIncoming ? (r.incoming_bal ?? 0) > 0 : (r.outgoing_bal ?? 0) > 0)
+    .filter((r) => (r[qtyCol] ?? 0) > 0)
     .filter((r) => r.product_name?.toLowerCase().includes(search.trim().toLowerCase()))
     .filter((r) => tableWarehouseFilter.length === 0 || tableWarehouseFilter.includes(r.warehouse));
 
@@ -827,15 +933,15 @@ export default function OrderTable() {
       {/* Controls */}
       <div className="flex flex-wrap items-center gap-2 mb-5 p-3 bg-white border border-gray-200 rounded-lg shadow-sm">
         <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
-          <button onClick={() => setProductType(PRODUCT_TYPE.RAW)}
+          <button onClick={() => changeProductType(PRODUCT_TYPE.RAW)}
             className={`px-4 py-1.5 text-sm font-medium transition-colors ${productType === PRODUCT_TYPE.RAW ? "bg-gray-900 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
             Raw Materials
           </button>
-          <button onClick={() => setProductType(PRODUCT_TYPE.FINISHED)}
+          <button onClick={() => changeProductType(PRODUCT_TYPE.FINISHED)}
             className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${productType === PRODUCT_TYPE.FINISHED ? "bg-gray-900 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
             Finished Products
           </button>
-          <button onClick={() => setProductType(PRODUCT_TYPE.PACKAGING)}
+          <button onClick={() => changeProductType(PRODUCT_TYPE.PACKAGING)}
             className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${productType === PRODUCT_TYPE.PACKAGING ? "bg-gray-900 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
             Packaging
           </button>
@@ -847,9 +953,15 @@ export default function OrderTable() {
             ↓ Incoming
           </button>
           <button onClick={() => setStockType(STOCK_TYPE.OUTGOING)}
-            className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${!isIncoming ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
-            ↑ Outgoing
+            className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${stockType === STOCK_TYPE.OUTGOING ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
+            {isFinished ? "↑ Load" : "↑ Outgoing"}
           </button>
+          {isFinished && (
+            <button onClick={() => setStockType(STOCK_TYPE.RETURN)}
+              className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${isReturn ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
+              ↩ Return
+            </button>
+          )}
         </div>
       </div>
 
@@ -863,7 +975,7 @@ export default function OrderTable() {
       {/* Add form */}
       <div className={`bg-white border border-gray-200 rounded-lg shadow-sm p-4 mb-5 transition-opacity ${isFinalized ? "opacity-60" : ""}`}>
         <h2 className="text-sm font-semibold text-black mb-4">
-          {isIncoming ? "Add Incoming Order" : "Add Outgoing Order"}
+          Add {stockLabel} Order
           <span className="ml-2 text-black font-normal">— {tabCfg.label}</span>
         </h2>
 
@@ -876,18 +988,26 @@ export default function OrderTable() {
             placeholder={warehouseOptions.length === 0 ? "No warehouses set" : "All warehouses"}
             onChange={handleWarehouseChange}
           />
-          <SearchableSelect label="Monitoring" value={formData.monitoring_employee}
-            options={monitoringOptions} disabled={isFinalized}
-            onChange={(v) => setFormData((p) => ({ ...p, monitoring_employee: v }))} />
-          {!isIncoming && (
-            <SearchableSelect label="Representative" value={formData.representative_employee}
-              options={representativeOptions} disabled={isFinalized}
-              onChange={(v) => setFormData((p) => ({ ...p, representative_employee: v }))} />
-          )}
-          {!isIncoming && (
-            <SearchableSelect label="Staff" value={formData.staff_employee}
-              options={staffOptions} disabled={isFinalized}
-              onChange={(v) => setFormData((p) => ({ ...p, staff_employee: v }))} />
+          {isFinished ? (
+            <SearchableSelect label="Agent" value={formData.agent_employee}
+              options={agentOptions} disabled={isFinalized}
+              onChange={(v) => setFormData((p) => ({ ...p, agent_employee: v }))} />
+          ) : (
+            <>
+              <SearchableSelect label="Monitoring" value={formData.monitoring_employee}
+                options={monitoringOptions} disabled={isFinalized}
+                onChange={(v) => setFormData((p) => ({ ...p, monitoring_employee: v }))} />
+              {!isIncoming && (
+                <SearchableSelect label="Representative" value={formData.representative_employee}
+                  options={representativeOptions} disabled={isFinalized}
+                  onChange={(v) => setFormData((p) => ({ ...p, representative_employee: v }))} />
+              )}
+              {!isIncoming && (
+                <SearchableSelect label="Staff" value={formData.staff_employee}
+                  options={staffOptions} disabled={isFinalized}
+                  onChange={(v) => setFormData((p) => ({ ...p, staff_employee: v }))} />
+              )}
+            </>
           )}
           {showSupplier && (
             <SearchableSelect label="Supplier" value={formData.supplier_name}
@@ -903,14 +1023,14 @@ export default function OrderTable() {
           />
           <div className="flex flex-col gap-1">
             <label className="text-xs font-medium uppercase tracking-wide text-black">
-              {isIncoming ? "Incoming Qty" : "Outgoing Qty"}
+              {qtyLabel}
             </label>
             <input type="number" min="0" placeholder="0" disabled={isFinalized}
               className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
-              value={isIncoming ? formData.incoming_bal : formData.outgoing_bal}
+              value={formData.qty}
               onChange={(e) => setFormData((p) => ({
                 ...p,
-                [isIncoming ? "incoming_bal" : "outgoing_bal"]: e.target.value,
+                qty: e.target.value,
               }))} />
           </div>
         </div>
@@ -952,42 +1072,52 @@ export default function OrderTable() {
             <div className="px-4 py-4 text-sm text-black">Loading…</div>
           ) : filteredRows.length === 0 ? (
             <div className="px-4 py-8 text-sm text-black text-center">
-              {search ? `No orders matching "${search}"` : `No ${stockType} orders found.`}
+              {search ? `No orders matching "${search}"` : `No ${stockLabel.toLowerCase()} orders found.`}
             </div>
           ) : (
             <table className="w-full text-sm min-w-[900px]">
               <thead>
                 <tr className="bg-gray-50 border-b border-gray-200">
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Warehouse</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Monitoring</th>
-                  {!isIncoming && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Representative</th>}
-                  {!isIncoming && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Staff</th>}
+                  {isFinished && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Agent</th>}
+                  {!isFinished && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Monitoring</th>}
+                  {!isFinished && !isIncoming && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Representative</th>}
+                  {!isFinished && !isIncoming && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Staff</th>}
                   {showSupplier && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Supplier</th>}
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Product</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">{isIncoming ? "Incoming Qty" : "Outgoing Qty"}</th>
+                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">{qtyLabel}</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Date</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {filteredRows.map((row) => {
+                {filteredRows.map((row, i) => {
                   const isEditing = editingId === row.id;
                   return (
-                    <tr key={row.id} className="hover:bg-gray-50 transition-colors">
+                    <tr key={row.id ?? `row-${i}`} className="hover:bg-gray-50 transition-colors">
                       <td className="px-4 py-3 text-black">{row.warehouse ?? "—"}</td>
-                      <td className="px-4 py-3 min-w-[160px]">
-                        {isEditing
-                          ? <SearchableSelect value={editData.monitoring_employee} options={monitoringOptions} onChange={(v) => handleEditChange("monitoring_employee", v)} />
-                          : <span className="text-black">{row.monitoring_employee}</span>}
-                      </td>
-                      {!isIncoming && (
+                      {isFinished && (
+                        <td className="px-4 py-3 min-w-[160px]">
+                          {isEditing
+                            ? <SearchableSelect value={editData.agent_employee ?? ""} options={agentOptions} onChange={(v) => handleEditChange("agent_employee", v)} />
+                            : <span className="text-black">{row.agent_employee ?? "—"}</span>}
+                        </td>
+                      )}
+                      {!isFinished && (
+                        <td className="px-4 py-3 min-w-[160px]">
+                          {isEditing
+                            ? <SearchableSelect value={editData.monitoring_employee} options={monitoringOptions} onChange={(v) => handleEditChange("monitoring_employee", v)} />
+                            : <span className="text-black">{row.monitoring_employee}</span>}
+                        </td>
+                      )}
+                      {!isFinished && !isIncoming && (
                         <td className="px-4 py-3 min-w-[160px]">
                           {isEditing
                             ? <SearchableSelect value={editData.representative_employee ?? ""} options={representativeOptions} onChange={(v) => handleEditChange("representative_employee", v)} />
                             : <span className="text-black">{row.representative_employee}</span>}
                         </td>
                       )}
-                      {!isIncoming && (
+                      {!isFinished && !isIncoming && (
                         <td className="px-4 py-3 min-w-[160px]">
                           {isEditing
                             ? <SearchableSelect value={editData.staff_employee ?? ""} options={staffOptions} onChange={(v) => handleEditChange("staff_employee", v)} />
@@ -1022,10 +1152,10 @@ export default function OrderTable() {
                         {isEditing ? (
                           <input type="number" min="0"
                             className="w-full rounded-md border border-gray-200 px-2 py-1 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
-                            value={isIncoming ? editData.incoming_bal : editData.outgoing_bal}
-                            onChange={(e) => handleEditChange(isIncoming ? "incoming_bal" : "outgoing_bal", e.target.value)} />
+                            value={editData[qtyCol] ?? ""}
+                            onChange={(e) => handleEditChange(qtyCol, e.target.value)} />
                         ) : (
-                          <span className="text-black">{isIncoming ? row.incoming_bal : row.outgoing_bal}</span>
+                          <span className="text-black">{row[qtyCol]}</span>
                         )}
                       </td>
                       <td className="px-4 py-3 text-xs text-black whitespace-nowrap">

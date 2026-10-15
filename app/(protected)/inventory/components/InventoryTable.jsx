@@ -15,7 +15,13 @@ function warehouseStyle(name) {
 // rare — loadData/prewarmOtherTab in the page already default it to 10).
 const DEFAULT_LOW_STOCK_VALUE = 10;
 
-export default function InventoryTable({ items, loading, onSelect, isFinalized, warehouseFilter }) {
+export default function InventoryTable({ items, loading, onSelect, isFinalized, warehouseFilter, tab }) {
+  // Finished Products use Incoming / Load / Return (load_bal, return_bal).
+  // Raw Materials and Packaging keep Incoming / Outgoing (outgoing_bal).
+  const isFinished = tab === "finished";
+  const outCol     = isFinished ? "load_bal" : "outgoing_bal";
+  const outLabel   = isFinished ? "Load" : "Outgoing";
+
   if (loading) {
     return (
       <div className="px-4 py-8 text-sm text-gray-400 text-center animate-pulse">
@@ -43,7 +49,10 @@ export default function InventoryTable({ items, loading, onSelect, isFinalized, 
             <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Warehouse</th>
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Beg</th>
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Incoming</th>
-            <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Outgoing</th>
+            <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">{outLabel}</th>
+            {isFinished && (
+              <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Return</th>
+            )}
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Current</th>
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Actual</th>
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">S/O</th>
@@ -56,6 +65,11 @@ export default function InventoryTable({ items, loading, onSelect, isFinalized, 
             const lowStockValue = Number(item.low_stock_value ?? DEFAULT_LOW_STOCK_VALUE);
             const isOut = item.current_bal === 0;
             const isLow = !isOut && item.current_bal < lowStockValue;
+
+            // Outgoing/Load value. Falls back to outgoing_bal so an older
+            // offline snapshot (saved before the rename) still renders.
+            const outValue    = Number(item[outCol] ?? item.outgoing_bal ?? 0);
+            const returnValue = Number(item.return_bal ?? 0);
 
             // Loss/excess: recomputed directly from current_bal vs actual_bal
             // rather than trusting item.loss, since the stored/live "loss"
@@ -119,8 +133,13 @@ export default function InventoryTable({ items, loading, onSelect, isFinalized, 
                   {item.incoming_bal > 0 ? `+${item.incoming_bal}` : item.incoming_bal}
                 </td>
                 <td className="px-4 py-3 text-right font-semibold text-red-500">
-                  {item.outgoing_bal > 0 ? `-${item.outgoing_bal}` : item.outgoing_bal}
+                  {outValue > 0 ? `-${outValue}` : outValue}
                 </td>
+                {isFinished && (
+                  <td className="px-4 py-3 text-right font-semibold text-green-600">
+                    {returnValue > 0 ? `+${returnValue}` : returnValue}
+                  </td>
+                )}
                 <td className="px-4 py-3 text-right">
                   <span
                     className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-semibold ${isOut

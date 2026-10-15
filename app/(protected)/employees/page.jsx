@@ -52,12 +52,12 @@ function ConfirmModal({ message, onConfirm, onCancel }) {
 
 // ─── shared form helpers ──────────────────────────────────────────────────────
 
-function FormFields({ form, setForm, fields, error, hints = {} }) {
+function FormFields({ form, setForm, fields, error, hints = {}, labels = {} }) {
   return (
     <div className="space-y-4">
       {fields.map((f) => (
         <div key={f}>
-          <label className="block text-sm font-medium text-gray-700 mb-1 capitalize">{f}</label>
+          <label className="block text-sm font-medium text-gray-700 mb-1 capitalize">{labels[f] ?? f}</label>
           <input
             value={form[f]}
             onChange={(e) => setForm((prev) => ({ ...prev, [f]: e.target.value }))}
@@ -544,6 +544,161 @@ function StaffTable() {
   );
 }
 
+// ─── agent table ──────────────────────────────────────────────────────────────
+
+function AgentTable() {
+  const [open, setOpen] = useState(true);
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState("");
+  const [showAdd, setShowAdd] = useState(false);
+  const [editRow, setEditRow] = useState(null);
+  const [deleteRow, setDeleteRow] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [form, setForm] = useState({ name: "", location: "" });
+  const [error, setError] = useState("");
+
+  const labels = { name: "Agent", location: "Location" };
+
+  useEffect(() => { load(); }, []);
+
+  async function load() {
+    const supabase = createClient();
+    setLoading(true);
+    const { data } = await supabase.from("agent_employee").select("*");
+    setRows((data ?? []).sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "")));
+    setLoading(false);
+  }
+
+  function openAdd() { setForm({ name: "", location: "" }); setError(""); setShowAdd(true); }
+  function openEdit(row) { setForm({ name: row.name ?? "", location: row.location ?? "" }); setError(""); setEditRow(row); }
+
+  async function save() {
+    const supabase = createClient();
+    if (!form.name.trim() || !form.location.trim()) { setError("Both fields are required."); return; }
+    setSaving(true); setError("");
+    const payload = { name: form.name.trim(), location: form.location.trim() };
+    if (editRow) {
+      const { error: e } = await supabase.from("agent_employee").update(payload).eq("id", editRow.id);
+      if (e) { setError(e.message); setSaving(false); return; }
+      setEditRow(null);
+    } else {
+      const { error: e } = await supabase.from("agent_employee").insert(payload);
+      if (e) { setError(e.message); setSaving(false); return; }
+      setShowAdd(false);
+    }
+    setSaving(false); load();
+  }
+
+  async function confirmDelete() {
+    const supabase = createClient();
+    await supabase.from("agent_employee").delete().eq("id", deleteRow.id);
+    setDeleteRow(null); load();
+  }
+
+  const filtered = rows.filter(
+    (r) =>
+      (r.name ?? "").toLowerCase().includes(search.toLowerCase()) ||
+      (r.location ?? "").toLowerCase().includes(search.toLowerCase())
+  );
+
+  return (
+    <div className="bg-white text-gray-900 border border-gray-200 rounded-lg shadow-sm overflow-hidden">
+      <div
+        onClick={() => setOpen((p) => !p)}
+        className="flex items-center justify-between px-4 py-3 border-b border-gray-200 bg-gray-50 hover:bg-gray-100 transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-gray-400 text-[10px]">{open ? "▲" : "▼"}</span>
+          <div>
+            <h2 className="text-sm font-semibold text-gray-900">Agents</h2>
+            <p className="text-xs text-gray-400 mt-0.5">{rows.length} agent{rows.length !== 1 ? "s" : ""}</p>
+          </div>
+        </div>
+        <div onClick={(e) => e.stopPropagation()}>
+          <button onClick={openAdd} className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-md transition-colors">
+            + Add agent
+          </button>
+        </div>
+      </div>
+
+      {open && (
+        <>
+          <div className="flex items-center gap-3 px-4 py-3 border-b border-gray-200 bg-gray-50">
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search by agent or location…"
+              className="w-full max-w-sm border border-gray-200 rounded-md px-3 py-1.5 text-sm text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            {search && <button onClick={() => setSearch("")} className="text-sm text-gray-400 hover:text-gray-600 transition-colors">Clear</button>}
+            {!loading && <span className="ml-auto text-xs text-gray-400 shrink-0">{filtered.length} {filtered.length === 1 ? "agent" : "agents"}</span>}
+          </div>
+
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="bg-gray-50 border-b border-gray-200">
+                <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Agent</th>
+                <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Location</th>
+                <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-100">
+              {loading ? (
+                <tr><td colSpan={3} className="px-4 py-4 text-sm text-gray-400">Loading…</td></tr>
+              ) : filtered.length === 0 ? (
+                <tr><td colSpan={3} className="px-4 py-8 text-sm text-gray-400 text-center">
+                  {search ? `No agents matching "${search}"` : "No agents yet"}
+                </td></tr>
+              ) : (
+                filtered.map((row) => (
+                  <tr key={row.id} className="hover:bg-gray-50 transition-colors">
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-2.5">
+                        <Avatar name={row.name} />
+                        <span className="font-medium text-gray-900">{row.name || "—"}</span>
+                      </div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <span className="inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">{row.location || "—"}</span>
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <button onClick={() => openEdit(row)} className="px-3 py-1.5 text-sm text-blue-600 hover:bg-blue-50 rounded-md transition-colors">Edit</button>
+                        <button onClick={() => setDeleteRow(row)} className="px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 rounded-md transition-colors">Delete</button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </>
+      )}
+
+      {showAdd && (
+        <Modal title="Add agent" onClose={() => setShowAdd(false)}>
+          <FormFields form={form} setForm={setForm} fields={["name", "location"]} labels={labels} error={error} />
+          <ModalActions onCancel={() => setShowAdd(false)} onSave={save} saving={saving} />
+        </Modal>
+      )}
+      {editRow && (
+        <Modal title="Edit agent" onClose={() => setEditRow(null)}>
+          <FormFields form={form} setForm={setForm} fields={["name", "location"]} labels={labels} error={error} />
+          <ModalActions onCancel={() => setEditRow(null)} onSave={save} saving={saving} />
+        </Modal>
+      )}
+      {deleteRow && (
+        <ConfirmModal
+          message={`Delete "${deleteRow.name || "this agent"}"? This cannot be undone.`}
+          onConfirm={confirmDelete}
+          onCancel={() => setDeleteRow(null)}
+        />
+      )}
+    </div>
+  );
+}
+
 // ─── page ─────────────────────────────────────────────────────────────────────
 
 export default function EmployeePage() {
@@ -552,7 +707,7 @@ export default function EmployeePage() {
       <div className="flex justify-between items-start mb-5">
         <div>
           <h1 className="text-xl font-semibold text-gray-900">Employees</h1>
-          <p className="text-sm text-gray-500 mt-0.5">Manage monitoring, representative, and staff personnel</p>
+          <p className="text-sm text-gray-500 mt-0.5">Manage monitoring, representative, staff, and agent personnel</p>
         </div>
       </div>
 
@@ -560,6 +715,7 @@ export default function EmployeePage() {
         <MonitoringTable />
         <RepresentativeTable />
         <StaffTable />
+        <AgentTable />
       </div>
     </div>
   );

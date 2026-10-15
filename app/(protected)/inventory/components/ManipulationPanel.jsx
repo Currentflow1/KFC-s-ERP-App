@@ -12,12 +12,18 @@ import {
 } from "@/lib/sync";
 
 // ─── Tab config (mirrors InventoryPage) ──────────────────────────────────────
+// outCol:    column that holds outgoing stock. Finished Products call it
+//            "load_bal"; the other tabs still use "outgoing_bal".
+// hasReturn: Finished Products also have a "return_bal" column. Returns put
+//            stock back, so they add to the balance like incoming does.
 const TAB_CONFIG = {
   raw: {
     inv:        "raw_materials_inventory",
     tx:         "raw_materials_transaction_log",
     snapshotKey:"raw",
     fk:         "raw_material_id",
+    outCol:     "outgoing_bal",
+    hasReturn:  false,
     hasSupplier: true,   // incoming raw materials need a supplier
   },
   finished: {
@@ -25,6 +31,8 @@ const TAB_CONFIG = {
     tx:         "finished_products_transaction_log",
     snapshotKey:"finished",
     fk:         "finished_product_id",
+    outCol:     "load_bal",
+    hasReturn:  true,
     hasSupplier: false,
   },
   packaging: {
@@ -32,6 +40,8 @@ const TAB_CONFIG = {
     tx:         "packaging_transaction_log",
     snapshotKey:"packaging",
     fk:         "packaging_id",
+    outCol:     "outgoing_bal",
+    hasReturn:  false,
     hasSupplier: true,   // packaging also has a supplier on incoming
   },
 };
@@ -135,12 +145,20 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
   const snapshotKey = tabCfg.snapshotKey;
   const fkField     = tabCfg.fk;
   const fkValue     = item[fkField] ?? null;
+  const outCol      = tabCfg.outCol;
+  const hasReturn   = tabCfg.hasReturn;
 
   // ── Stock direction ───────────────────────────────────────────────────────
+  // "incoming" | "outgoing" (called Load on Finished Products) | "return"
   const [stockMode, setStockMode] = useState("incoming");
   const isIncoming   = stockMode === "incoming";
+  const isOutgoing   = stockMode === "outgoing";
+  const isReturn     = stockMode === "return";
   // Show supplier when the tab supports it AND we're adding incoming stock
   const showSupplier = tabCfg.hasSupplier && isIncoming;
+
+  const outLabel  = hasReturn ? "Load" : "Outgoing";
+  const modeLabel = isIncoming ? "Incoming" : isReturn ? "Return" : outLabel;
 
   // ── Form state ────────────────────────────────────────────────────────────
   const [qty,                    setQty]                    = useState("");
@@ -172,6 +190,7 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
   const displayedCurrent = Number(item.current_bal      ?? 0);
   const pendingIn        = Number(item._pendingIncoming  ?? 0);
   const pendingOut       = Number(item._pendingOutgoing  ?? 0);
+  const pendingReturn    = Number(item._pendingReturn    ?? 0);
 
   // ── Init: permissions + options ───────────────────────────────────────────
 
@@ -249,14 +268,54 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // ── Mode switching ────────────────────────────────────────────────────────
+
+  function switchMode(mode) {
+    setStockMode(mode);
+    setQty("");
+    setTxError(null);
+    setSupplierName("");
+    // Representative + staff only apply to outgoing / load.
+    if (mode !== "outgoing") {
+      setRepresentativeEmployee("");
+      setStaffEmployee("");
+    }
+  }
+
+  // ── Stored balances while offline ─────────────────────────────────────────
+  // `item` is the merged/display row from InventoryPage, which folds still-
+  // pending (unfinalized) transaction totals into incoming/outgoing/return.
+  // Those pending amounts are NOT in the stored columns yet — they are only
+  // committed at Finalize — so they must be stripped back out before queuing
+  // a write, or they get counted twice (see the long note in applyChange).
+  // Raw + Packaging keep using sanitizeInventoryRow. Finished Products have
+  // load_bal / return_bal, so the overlay is stripped here directly.
+  function storedBalancesFromItem() {
+    if (!hasReturn) {
+      const raw = sanitizeInventoryRow(item);
+      return {
+        beg:      raw.beg_bal,
+        incoming: raw.incoming_bal,
+        outgoing: raw.outgoing_bal,
+        returned: 0,
+        current:  raw.current_bal,
+      };
+    }
+    const beg      = Number(item.beg_bal ?? 0);
+    const incoming = Number(item.incoming_bal ?? 0) - pendingIn;
+    const outgoing = Number(item[outCol] ?? 0)       - pendingOut;
+    const returned = Number(item.return_bal ?? 0)    - pendingReturn;
+    return { beg, incoming, outgoing, returned, current: beg + incoming + returned - outgoing };
+  }
+
   // ── Validation ────────────────────────────────────────────────────────────
 
   function validate() {
     if (!monitoringEmployee) {
       setTxError("Select a monitoring employee."); return false;
     }
-    if (!isIncoming && !representativeEmployee) {
-      setTxError("Select a representative employee for outgoing."); return false;
+    if (isOutgoing && !representativeEmployee) {
+      setTxError(`Select a representative employee for ${outLabel.toLowerCase()}.`); return false;
     }
     if (showSupplier && !supplierName) {
       setTxError("Select a supplier for incoming stock."); return false;
@@ -270,8 +329,10 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
   }
 
   // ── Tx log payload ────────────────────────────────────────────────────────
+  // mode: "in" | "out" | "return" | null (count correction)
 
   function buildTxPayload({ mode, q, actual_bal, loss, txType }) {
+    const isMove = txType === "stock_movement";
     return {
       inventory_id:            item.id,
       monitoring_employee:     monitoringEmployee,
@@ -280,8 +341,9 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
       // supplier_name only exists on raw + packaging tx log tables
       ...(tabCfg.hasSupplier ? { supplier_name: showSupplier ? (supplierName || null) : null } : {}),
       product_name:            item.name,
-      incoming_bal:            txType === "stock_movement" && mode === "in"  ? q : 0,
-      outgoing_bal:            txType === "stock_movement" && mode === "out" ? q : 0,
+      incoming_bal:            isMove && mode === "in"  ? q : 0,
+      [outCol]:                isMove && mode === "out" ? q : 0,
+      ...(hasReturn ? { return_bal: isMove && mode === "return" ? q : 0 } : {}),
       finalized_at:            new Date().toISOString(),
       created_by:              userId,
       transaction_source:      "manipulated",
@@ -292,7 +354,7 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
     };
   }
 
-  // ── Apply IN / OUT ────────────────────────────────────────────────────────
+  // ── Apply IN / OUT / RETURN ───────────────────────────────────────────────
 
   async function applyChange() {
     if (isFinalized) {
@@ -301,12 +363,12 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
     }
     if (!validate()) return;
     const q    = Number(qty);
-    const mode = isIncoming ? "in" : "out";
+    const mode = isIncoming ? "in" : isReturn ? "return" : "out";
     setSaving(true);
 
     await onUpdated(async () => {
       const online = isOnline();
-      let beg, incoming, outgoing, existing_actual;
+      let beg, incoming, outgoing, returned, existing_actual;
 
       if (online) {
         const { data, error } = await supabase
@@ -314,37 +376,41 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
         if (error || !data) { alert("Failed to fetch current values."); return null; }
         beg             = Number(data.beg_bal      ?? 0);
         incoming        = Number(data.incoming_bal  ?? 0);
-        outgoing        = Number(data.outgoing_bal  ?? 0);
+        outgoing        = Number(data[outCol]       ?? 0);
+        returned        = hasReturn ? Number(data.return_bal ?? 0) : 0;
         existing_actual = data.actual_bal != null ? Number(data.actual_bal) : null;
       } else {
         // `item` here is the merged/display row from InventoryPage.loadData(),
         // which already folds in still-pending (unfinalized) transaction
-        // totals via _pendingIncoming/_pendingOutgoing so the UI shows the
-        // "live" balance. Those pending amounts are NOT yet written to the
-        // raw inventory columns — they only get committed at Finalize.
-        // Using item.incoming_bal / item.outgoing_bal directly here would
-        // double-count them: once now (queued write) and again later when
-        // Finalize adds the still-pending tx rows on top. sanitizeInventoryRow
-        // strips the pending overlay back out so the queued write reflects
-        // the true stored column values, matching what the online branch
-        // reads directly from Supabase.
-        const raw = sanitizeInventoryRow(item);
-        beg             = raw.beg_bal;
-        incoming        = raw.incoming_bal;
-        outgoing        = raw.outgoing_bal;
+        // totals via _pendingIncoming/_pendingOutgoing/_pendingReturn so the
+        // UI shows the "live" balance. Those pending amounts are NOT yet
+        // written to the raw inventory columns — they only get committed at
+        // Finalize. Using the display values directly here would double-count
+        // them: once now (queued write) and again later when Finalize adds
+        // the still-pending tx rows on top. storedBalancesFromItem() strips
+        // the pending overlay back out so the queued write reflects the true
+        // stored column values, matching what the online branch reads
+        // directly from Supabase.
+        const stored    = storedBalancesFromItem();
+        beg             = stored.beg;
+        incoming        = stored.incoming;
+        outgoing        = stored.outgoing;
+        returned        = stored.returned;
         existing_actual = item.actual_bal != null ? Number(item.actual_bal) : null;
       }
 
-      if (mode === "in")  incoming += q;
-      if (mode === "out") outgoing += q;
+      if (mode === "in")     incoming += q;
+      if (mode === "out")    outgoing += q;
+      if (mode === "return") returned += q;
 
-      const current_bal = beg + incoming - outgoing;
+      const current_bal = beg + incoming + returned - outgoing;
       const actual_bal  = existing_actual ?? current_bal;
       const loss        = existing_actual != null ? Math.max(0, current_bal - existing_actual) : 0;
 
       const invPayload = {
         id: item.id, name: item.name,
-        beg_bal: beg, incoming_bal: incoming, outgoing_bal: outgoing,
+        beg_bal: beg, incoming_bal: incoming, [outCol]: outgoing,
+        ...(hasReturn ? { return_bal: returned } : {}),
         current_bal, actual_bal, loss,
         warehouse: warehouse || null,
         [fkField]: fkValue,
@@ -356,7 +422,8 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
       if (!synced) {
         await queueTxLog(txLogTable, txPayload);
         const patch = {
-          beg_bal: beg, incoming_bal: incoming, outgoing_bal: outgoing,
+          beg_bal: beg, incoming_bal: incoming, [outCol]: outgoing,
+          ...(hasReturn ? { return_bal: returned } : {}),
           current_bal, actual_bal, loss, warehouse: warehouse || null,
         };
         await patchInventorySnapshot(snapshotKey, item.id, patch);
@@ -389,7 +456,7 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
     await onUpdated(async () => {
       const online = isOnline();
       const a      = Number(actual);
-      let current_bal, beg_bal, incoming_bal, outgoing_bal;
+      let current_bal, beg_bal, incoming_bal, outgoing_bal, return_bal;
 
       if (online) {
         const { data, error } = await supabase
@@ -397,26 +464,30 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
         if (error || !data) { alert("Failed to fetch current values."); return null; }
         beg_bal      = Number(data.beg_bal      ?? 0);
         incoming_bal = Number(data.incoming_bal  ?? 0);
-        outgoing_bal = Number(data.outgoing_bal  ?? 0);
+        outgoing_bal = Number(data[outCol]       ?? 0);
+        return_bal   = hasReturn ? Number(data.return_bal ?? 0) : 0;
         current_bal  = Number(data.current_bal   ?? 0);
       } else {
         // Same reasoning as applyChange()'s offline branch above: `item`'s
         // balance fields are display-merged with still-pending transaction
-        // totals. Strip that overlay via sanitizeInventoryRow before queuing
-        // the write, or the pending amount gets committed here AND again at
-        // Finalize — producing doubled/incorrect inventory values while the
+        // totals. Strip that overlay before queuing the write, or the
+        // pending amount gets committed here AND again at Finalize —
+        // producing doubled/incorrect inventory values while the
         // transaction log (untouched by this write) stays correct.
-        const raw = sanitizeInventoryRow(item);
-        beg_bal      = raw.beg_bal;
-        incoming_bal = raw.incoming_bal;
-        outgoing_bal = raw.outgoing_bal;
-        current_bal  = raw.current_bal;
+        const stored = storedBalancesFromItem();
+        beg_bal      = stored.beg;
+        incoming_bal = stored.incoming;
+        outgoing_bal = stored.outgoing;
+        return_bal   = stored.returned;
+        current_bal  = stored.current;
       }
 
       const loss       = Math.max(0, current_bal - a);
       const invPayload = {
         id: item.id, name: item.name,
-        beg_bal, incoming_bal, outgoing_bal, current_bal,
+        beg_bal, incoming_bal, [outCol]: outgoing_bal,
+        ...(hasReturn ? { return_bal } : {}),
+        current_bal,
         actual_bal: a, loss,
         warehouse: warehouse || null,
         [fkField]: fkValue,
@@ -532,25 +603,26 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
       </div>
 
       {/* Pending orders */}
-      {(pendingIn > 0 || pendingOut > 0) && (
+      {(pendingIn > 0 || pendingOut > 0 || pendingReturn > 0) && (
         <div className="mb-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
           <div className="font-semibold mb-0.5">Pending orders (not yet closed)</div>
-          {pendingIn  > 0 && <div>↓ Incoming: +{pendingIn}</div>}
-          {pendingOut > 0 && <div>↑ Outgoing: −{pendingOut}</div>}
+          {pendingIn     > 0 && <div>↓ Incoming: +{pendingIn}</div>}
+          {pendingReturn > 0 && <div>↩ Return: +{pendingReturn}</div>}
+          {pendingOut    > 0 && <div>↑ {outLabel}: −{pendingOut}</div>}
         </div>
       )}
 
       {/* ── Stock Movement ── */}
       <div className="border-t border-gray-100 pt-3">
         <p className="text-xs font-semibold text-black mb-3">
-          {isIncoming ? "Add Incoming" : "Add Outgoing"}
+          Add {modeLabel}
           <span className="ml-1.5 text-black font-normal">— {tabLabel}</span>
         </p>
 
-        {/* Incoming / Outgoing toggle */}
+        {/* Incoming / Outgoing (Load) / Return toggle */}
         <div className="flex rounded-md border border-gray-200 overflow-hidden mb-3">
           <button
-            onClick={() => { setStockMode("incoming"); setQty(""); setTxError(null); setSupplierName(""); setRepresentativeEmployee(""); setStaffEmployee(""); }}
+            onClick={() => switchMode("incoming")}
             disabled={isFinalized}
             className={`flex-1 py-1.5 text-xs font-medium transition-colors ${
               isIncoming ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"
@@ -559,14 +631,25 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
             ↓ Incoming
           </button>
           <button
-            onClick={() => { setStockMode("outgoing"); setQty(""); setTxError(null); setSupplierName(""); }}
+            onClick={() => switchMode("outgoing")}
             disabled={isFinalized}
             className={`flex-1 py-1.5 text-xs font-medium border-l border-gray-200 transition-colors ${
-              !isIncoming ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"
+              isOutgoing ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"
             } ${isFinalized ? "opacity-50 cursor-not-allowed" : ""}`}
           >
-            ↑ Outgoing
+            ↑ {outLabel}
           </button>
+          {hasReturn && (
+            <button
+              onClick={() => switchMode("return")}
+              disabled={isFinalized}
+              className={`flex-1 py-1.5 text-xs font-medium border-l border-gray-200 transition-colors ${
+                isReturn ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"
+              } ${isFinalized ? "opacity-50 cursor-not-allowed" : ""}`}
+            >
+              ↩ Return
+            </button>
+          )}
         </div>
 
         <div className="space-y-3">
@@ -581,8 +664,8 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
             disabled={isFinalized}
           />
 
-          {/* Representative — outgoing only (required) */}
-          {!isIncoming && (
+          {/* Representative — outgoing / load only (required) */}
+          {isOutgoing && (
             <SearchableSelect
               label="Representative"
               value={representativeEmployee}
@@ -593,8 +676,8 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
             />
           )}
 
-          {/* Staff — outgoing only */}
-          {!isIncoming && (
+          {/* Staff — outgoing / load only */}
+          {isOutgoing && (
             <SearchableSelect
               label="Staff"
               value={staffEmployee}
@@ -620,7 +703,7 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
           {/* Qty */}
           <div className="flex flex-col gap-1">
             <label className="text-xs font-semibold uppercase tracking-wide text-black">
-              {isIncoming ? "Incoming Qty" : "Outgoing Qty"}
+              {modeLabel} Qty
             </label>
             <input
               value={qty}
@@ -639,11 +722,11 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
             onClick={applyChange}
             disabled={saving || isFinalized}
             className={`w-full py-2 rounded text-sm font-medium text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-              isIncoming ? "bg-green-600 hover:bg-green-700" : "bg-red-600 hover:bg-red-700"
+              isOutgoing ? "bg-red-600 hover:bg-red-700" : "bg-green-600 hover:bg-green-700"
             }`}
             title={isFinalized ? "Panel locked — undo finalize to edit" : ""}
           >
-            {saving ? "Saving…" : isIncoming ? "+ Apply Incoming" : "− Apply Outgoing"}
+            {saving ? "Saving…" : isOutgoing ? `− Apply ${outLabel}` : `+ Apply ${modeLabel}`}
           </button>
         </div>
       </div>
