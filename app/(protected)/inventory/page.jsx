@@ -33,6 +33,12 @@ import DashboardCards from "@/components/DashboardCards";
 //            to "load_bal"; Raw + Packaging still use "outgoing_bal".
 // hasReturn: Finished Products also have "return_bal". A return puts stock
 //            back, so current = beg + incoming + return - outgoing/load.
+// BO (bad order): Finished Products also have "bo_bal". It is TRACKED ONLY —
+//            it never enters current_bal (see hasBO below).
+//
+// NOTE: "finished" stays in TAB_CONFIG (the helpers below need it) but is no
+// longer shown on this page's own tab bar — the Finished Products Inventory
+// now lives in Deliveries, which renders this page with lockedTab="finished".
 const TAB_CONFIG = {
   raw: {
     tx: "raw_materials_transaction_log",
@@ -68,10 +74,9 @@ const TAB_CONFIG = {
     label: "Packaging",
   },
 };
-// Raw is now first / the priority tab — this drives both the button order
-// below and, combined with the useState/boot changes further down, which
-// tab loads first when the page opens.
-const TAB_ORDER = ["raw", "finished", "packaging"];
+// Tabs shown on the standalone Inventory page. Raw is the priority tab — this
+// drives both the button order below and which tab loads first.
+const TAB_ORDER = ["raw", "packaging"];
 
 // Fallback used only if a row's static record is missing/unreachable —
 // mirrors the DB column default so behavior degrades gracefully.
@@ -86,10 +91,16 @@ function staticTable(tab) { return cfg(tab).static; }
 function fkField(tab) { return cfg(tab).fk; }
 function outCol(tab) { return cfg(tab).outCol; }
 function hasReturn(tab) { return cfg(tab).hasReturn; }
+// BO (bad order) is tracked on Finished Products only. It never counts toward current_bal.
+function hasBO(tab) { return tab === "finished"; }
 
 // Column list for reading a tab's transaction rows.
 function txSelect(tab, lead = "inventory_id") {
-  return [lead, "incoming_bal", outCol(tab), ...(hasReturn(tab) ? ["return_bal"] : [])].join(", ");
+  return [
+    lead, "incoming_bal", outCol(tab),
+    ...(hasReturn(tab) ? ["return_bal"] : []),
+    ...(hasBO(tab) ? ["bo_bal"] : []),
+  ].join(", ");
 }
 
 // Sum still-pending transaction rows per inventory row.
@@ -98,15 +109,16 @@ function sumPending(tab, txRows) {
   const totals = {};
   (txRows || []).forEach((r) => {
     const id = r.inventory_id;
-    if (!totals[id]) totals[id] = { incoming: 0, outgoing: 0, returned: 0 };
+    if (!totals[id]) totals[id] = { incoming: 0, outgoing: 0, returned: 0, bo: 0 };
     totals[id].incoming += Number(r.incoming_bal ?? 0);
     totals[id].outgoing += Number(r[oc] ?? 0);
     totals[id].returned += Number(r.return_bal ?? 0);
+    totals[id].bo += Number(r.bo_bal ?? 0);
   });
   return totals;
 }
 
-const NO_PENDING = { incoming: 0, outgoing: 0, returned: 0 };
+const NO_PENDING = { incoming: 0, outgoing: 0, returned: 0, bo: 0 };
 
 // Builds the display row for the table: stored balances plus any pending
 // (not-yet-finalized) transactions layered on top.
@@ -119,6 +131,8 @@ function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById) {
   const incoming_bal = Number(row.incoming_bal ?? 0) + tx.incoming;
   const outgoing = Number(row[oc] ?? 0) + tx.outgoing;
   const returned = withReturn ? Number(row.return_bal ?? 0) + tx.returned : 0;
+  // BO is tracked only — it is NOT part of current_bal below.
+  const bo_bal = hasBO(t) ? Number(row.bo_bal ?? 0) + tx.bo : 0;
   const current_bal = beg_bal + incoming_bal + returned - outgoing;
   // Loss must reflect the *live* current_bal — which already folds in
   // pending, not-yet-finalized orders via tx.incoming/tx.outgoing/tx.returned —
@@ -152,6 +166,8 @@ function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById) {
     _pendingIncoming: tx.incoming,
     _pendingOutgoing: tx.outgoing,
     _pendingReturn: tx.returned,
+    _pendingBO: tx.bo,
+    ...(hasBO(t) ? { bo_bal } : {}),
     _discontinued: discontinuedIds.has(staticId),
     raw_material_id: row.raw_material_id ?? null,
     finished_product_id: row.finished_product_id ?? null,
@@ -166,9 +182,12 @@ function sortItems(list) {
   );
 }
 
+// Pinned to the business timezone so this page and the Order Table always
+// agree on which day is "today" (must match business_today() in the database).
 function todayLocal() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
 }
 function isOnline() { return typeof navigator === "undefined" ? true : navigator.onLine; }
 
@@ -245,11 +264,16 @@ function WarehouseMultiSelect({ options, selected, onChange }) {
   );
 }
 
-export default function InventoryPage() {
+// `lockedTab` pins the page to one tab and hides the tab switcher (the
+// Deliveries page renders <InventoryPage lockedTab="finished" />).
+export default function InventoryPage({ lockedTab = null }) {
   const supabase = createClient();
 
-  // Raw is now the default landing tab.
-  const [tab, setTab] = useState("raw");
+  const initialTab = lockedTab ?? "raw";
+  const visibleTabs = lockedTab ? [lockedTab] : TAB_ORDER;
+
+  // Raw is the default landing tab on the standalone page.
+  const [tab, setTab] = useState(initialTab);
   const [date, setDate] = useState("");
 
   const [items, setItems] = useState([]);
@@ -268,7 +292,7 @@ export default function InventoryPage() {
   const [availableWarehouses, setAvailableWarehouses] = useState([]);
   const [search, setSearch] = useState("");
 
-  const tabRef = useRef("raw");
+  const tabRef = useRef(initialTab);
   const dateRef = useRef("");
   tabRef.current = tab;
   dateRef.current = date;
@@ -486,10 +510,10 @@ export default function InventoryPage() {
   // ─── boot ─────────────────────────────────────────────────────────────────
 
   useEffect(() => {
-    // Boot with Raw as the primary tab (matches tab/tabRef default above);
-    // Finished + Packaging get prewarmed in the background below so they
-    // still open instantly once the user switches to them.
-    const t = "raw";
+    // Boot with the initial tab (Raw on the standalone page, or the locked
+    // tab when embedded); any other visible tabs get prewarmed in the
+    // background below so they still open instantly once the user switches.
+    const t = tabRef.current;
     async function boot() {
       await resetDailyIfNeeded();
       await evictStaleQueueEntries();
@@ -503,8 +527,7 @@ export default function InventoryPage() {
       ]);
       setBooted(true);
       if (isOnline()) {
-        prewarmOtherTab("finished");
-        prewarmOtherTab("packaging");
+        visibleTabs.filter((x) => x !== t).forEach((x) => prewarmOtherTab(x));
       }
     }
     boot();
@@ -566,7 +589,7 @@ export default function InventoryPage() {
   // ─── realtime ─────────────────────────────────────────────────────────────
 
   useEffect(() => {
-    const subs = TAB_ORDER.map((t) =>
+    const subs = visibleTabs.map((t) =>
       supabase
         .channel(`${t}-tx-live`)
         .on(
@@ -631,6 +654,7 @@ export default function InventoryPage() {
           const pendingIn = Number(item._pendingIncoming ?? 0);
           const pendingOut = Number(item._pendingOutgoing ?? 0);
           const pendingRet = Number(item._pendingReturn ?? 0);
+          const pendingBO = Number(item._pendingBO ?? 0);
 
           const beg_bal = Number(stored.beg_bal ?? 0);
           const incoming_bal = Number(stored.incoming_bal ?? 0) + pendingIn;
@@ -655,6 +679,8 @@ export default function InventoryPage() {
             _pendingIncoming: pendingIn,
             _pendingOutgoing: pendingOut,
             _pendingReturn: pendingRet,
+            _pendingBO: pendingBO,
+            ...(hasBO(t) ? { bo_bal: Number(stored.bo_bal ?? 0) + pendingBO } : {}),
           };
         });
         await saveInventorySnapshot(snapKey, merged);
@@ -948,6 +974,8 @@ export default function InventoryPage() {
         const incoming_bal = Number(row.incoming_bal ?? 0) + tt.incoming;
         const outgoing = Number(row[oc] ?? 0) + tt.outgoing;
         const returned = withReturn ? Number(row.return_bal ?? 0) + tt.returned : 0;
+        // BO is tracked only — it is NOT part of current_bal below.
+        const bo = hasBO(t) ? Number(row.bo_bal ?? 0) + tt.bo : 0;
         const current_bal = Number(row.beg_bal ?? 0) + incoming_bal + returned - outgoing;
         const actual_bal = Number(row.actual_bal ?? current_bal);
         // Signed convention (actual - current): negative = shortage,
@@ -959,6 +987,7 @@ export default function InventoryPage() {
         return {
           ...row,
           incoming_bal,
+          ...(hasBO(t) ? { bo_bal: bo } : {}),
           [oc]: outgoing,
           ...(withReturn ? { return_bal: returned } : {}),
           current_bal,
@@ -981,6 +1010,7 @@ export default function InventoryPage() {
         incoming_bal: row.incoming_bal,
         [oc]: row[oc],
         ...(withReturn ? { return_bal: row.return_bal ?? 0 } : {}),
+        ...(hasBO(t) ? { bo_bal: row.bo_bal ?? 0 } : {}),
         current_bal: row.current_bal,
         actual_bal: row.actual_bal,
         loss: row.loss,
@@ -1007,6 +1037,7 @@ export default function InventoryPage() {
         incoming_bal: 0,
         [oc]: 0,
         ...(withReturn ? { return_bal: 0 } : {}),
+        ...(hasBO(t) ? { bo_bal: 0 } : {}),
         current_bal: row.actual_bal,
         actual_bal: row.actual_bal,
         loss: row.loss,
@@ -1173,21 +1204,23 @@ export default function InventoryPage() {
       )}
 
       <div className="flex flex-wrap items-center gap-2 mb-5 p-3 bg-white border border-gray-200 rounded-lg shadow-sm">
-        <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
-          {TAB_ORDER.map((t, idx) => (
-            <button
-              key={t}
-              onClick={() => setTab(t)}
-              className={`px-4 py-1.5 text-sm font-medium transition-colors ${idx > 0 ? "border-l border-gray-200" : ""} ${
-                tab === t
-                  ? "bg-blue-600 text-white"
-                  : "bg-white text-black hover:bg-gray-50"
-              }`}
-            >
-              {cfg(t).label}
-            </button>
-          ))}
-        </div>
+        {!lockedTab && (
+          <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
+            {visibleTabs.map((t, idx) => (
+              <button
+                key={t}
+                onClick={() => setTab(t)}
+                className={`px-4 py-1.5 text-sm font-medium transition-colors ${idx > 0 ? "border-l border-gray-200" : ""} ${
+                  tab === t
+                    ? "bg-blue-600 text-white"
+                    : "bg-white text-black hover:bg-gray-50"
+                }`}
+              >
+                {cfg(t).label}
+              </button>
+            ))}
+          </div>
+        )}
 
         <InventoryCalendar tab={tab} date={date} onSelectDate={setDate} />
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useRef, Fragment } from "react";
+import { useEffect, useState, useRef, useMemo, Fragment } from "react";
 import { createClient } from "@/lib/supabaseClient";
 import { getCache, setCache } from "@/lib/sync";
 
@@ -27,16 +27,6 @@ function rangeStart(daysAgo) {
   const d = new Date();
   d.setDate(d.getDate() - daysAgo);
   return isoDate(d);
-}
-
-function summarize(rows) {
-  const days = new Set(rows.map((r) => r.inventory_date));
-  return {
-    days: days.size,
-    incoming: rows.reduce((a, r) => a + Number(r.incoming_bal || 0), 0),
-    outgoing: rows.reduce((a, r) => a + Number(r.outgoing_bal || 0), 0),
-    loss: rows.reduce((a, r) => a + Number(r.loss || 0), 0),
-  };
 }
 
 function fmt(n) { return Number(n ?? 0).toLocaleString(); }
@@ -77,17 +67,41 @@ function fmtDateTimeCSV(val) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-// ─── tab → table mapping (Raw / Finished / Packaging) ─────────────────────────
+// ─── sorting / grouping ───────────────────────────────────────────────────────
+
+function cmp(a, b) {
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  return String(a ?? "").localeCompare(String(b ?? ""), undefined, { sensitivity: "base", numeric: true });
+}
+function sortRows(rows, sort, get) {
+  const m = sort.dir === "asc" ? 1 : -1;
+  return [...rows].sort((a, b) => m * cmp(get(a, sort.key), get(b, sort.key)));
+}
+function nextSort(s, k) {
+  return s.key === k ? { key: k, dir: s.dir === "asc" ? "desc" : "asc" } : { key: k, dir: "asc" };
+}
+// Groups rows by keyFn, keeping each group's rows in their current (sorted) order.
+function groupRows(rows, keyFn) {
+  const map = new Map();
+  rows.forEach((r) => {
+    const k = String(keyFn(r) ?? "—") || "—";
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(r);
+  });
+  return Array.from(map.entries())
+    .sort((a, b) => cmp(a[0], b[0]))
+    .map(([key, items]) => ({ key, rows: items }));
+}
+function sumBy(rows, f) { return rows.reduce((a, r) => a + raw(f(r)), 0); }
+
+// ─── tab → table mapping (Raw / Packaging) ────────────────────────────────────
+// Finished Products no longer live on this page — they moved to Deliveries.
 
 function historyTable(tab) {
-  if (tab === "raw") return "raw_materials_inventory_history";
-  if (tab === "packaging") return "packaging_inventory_history";
-  return "finished_products_inventory_history";
+  return tab === "packaging" ? "packaging_inventory_history" : "raw_materials_inventory_history";
 }
 function txLogTable(tab) {
-  if (tab === "raw") return "raw_materials_transaction_log";
-  if (tab === "packaging") return "packaging_transaction_log";
-  return "finished_products_transaction_log";
+  return tab === "packaging" ? "packaging_transaction_log" : "raw_materials_transaction_log";
 }
 // The *live inventory* table — this is what inventory_id on history/tx-log
 // rows actually points to (see the *_inventory_id_fkey constraints in the
@@ -95,13 +109,11 @@ function txLogTable(tab) {
 // correct source for resolving a history/tx row's warehouse when the row
 // itself doesn't carry its own `warehouse` value.
 function invTable(tab) {
-  if (tab === "raw") return "raw_materials_inventory";
-  if (tab === "packaging") return "packaging_inventory";
-  return "finished_products_inventory";
+  return tab === "packaging" ? "packaging_inventory" : "raw_materials_inventory";
 }
-// Raw and Packaging both carry a supplier on incoming stock; Finished does not.
-function hasSupplierCol(tab) {
-  return tab === "raw" || tab === "packaging";
+// Raw and Packaging both carry a supplier on incoming stock.
+function hasSupplierCol() {
+  return true;
 }
 
 // ─── status helper (mirrors TransactionLogsTable) ─────────────────────────────
@@ -174,7 +186,7 @@ function exportHistoryCSV(rows, tab) {
   downloadCSV(`inventory-history-${tab}-${todayLocal()}.csv`, headers, data);
 }
 
-function exportMonthlySummaryCSV(rows, tab, monthLabel) {
+function exportMonthlySummaryCSV(rows, tab) {
   const headers = ["Product", "Beg Bal", "Incoming", "Outgoing", "Current Bal", "Actual Bal", "S/O"];
   const data = rows.map((p) => [
     p.name,
@@ -270,10 +282,10 @@ function col(value, width, align = "left") {
   return align === "right" ? s.padStart(width) : s.padEnd(width);
 }
 
-function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, active, period, hasSupplier }) {
+function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSupplier }) {
   const W = 132;
   const divider = "-".repeat(W);
-  const title = `INVENTORY RECORDS — ${tab.toUpperCase()} MATERIALS`;
+  const title = `INVENTORY RECORDS — ${tab.toUpperCase()}`;
   const filter = dateFrom || dateTo
     ? `Period: ${dateFrom || "start"} to ${dateTo || todayLocal()}`
     : `Printed: ${new Date().toLocaleString(undefined, {
@@ -285,19 +297,6 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, active, p
   lines.push(title.padStart(Math.floor((W + title.length) / 2)));
   lines.push(filter);
   lines.push("");
-
-  if (active && active.days > 0) {
-    const periodLabel = period === "weekly" ? "Last 7 days" : "Last 30 days";
-    lines.push(`SUMMARY — ${periodLabel} (${active.days} closed day${active.days === 1 ? "" : "s"})`);
-    lines.push(divider);
-    lines.push(
-      col("Incoming", 20) + col(String(active.incoming), 20, "right") +
-      col("Outgoing", 20) + col(String(active.outgoing), 20, "right") +
-      col("S/O", 20) + col(String(active.loss), 12, "right")
-    );
-    lines.push(divider);
-    lines.push("");
-  }
 
   // history
   lines.push("FINALIZED HISTORY");
@@ -409,7 +408,7 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, active, p
 function buildMonthlySummaryHTML({ tab, monthLabel, rows }) {
   const W = 110;
   const divider = "-".repeat(W);
-  const title = `MONTHLY SUMMARY — ${tab.toUpperCase()} MATERIALS`;
+  const title = `MONTHLY SUMMARY — ${tab.toUpperCase()}`;
 
   const lines = [];
   lines.push(title.padStart(Math.floor((W + title.length) / 2)));
@@ -495,16 +494,6 @@ function openDotMatrixPrint(opts) {
 
 // ─── sub-components ───────────────────────────────────────────────────────────
 
-function StatCard({ label, value, colorClass, sub }) {
-  return (
-    <div className="bg-gray-50 border border-gray-100 rounded px-3 py-2">
-      <p className="text-[10px] font-medium uppercase tracking-wide text-gray-500 mb-0.5">{label}</p>
-      <p className={`text-base font-bold ${colorClass}`}>{fmt(value)}</p>
-      {sub && <p className="text-[10px] text-gray-500 mt-0.5">{sub}</p>}
-    </div>
-  );
-}
-
 function EmptyState({ message }) {
   return <div className="py-10 text-center text-sm text-gray-500">{message}</div>;
 }
@@ -554,6 +543,42 @@ function SectionHeader({ title, count, countLabel, open, onToggle, actions }) {
       </button>
       {actions && open && (
         <div className="flex items-center gap-1.5">{actions}</div>
+      )}
+    </div>
+  );
+}
+
+// Clickable, sortable column header.
+function SortTh({ label, k, sort, onSort, className = "px-4 py-2.5" }) {
+  const active = sort.key === k;
+  return (
+    <th className={`${className} text-left text-xs font-medium text-gray-500 uppercase tracking-wide whitespace-nowrap`}
+        aria-sort={active ? (sort.dir === "asc" ? "ascending" : "descending") : "none"}>
+      <button type="button" onClick={() => onSort(k)}
+        className="inline-flex items-center gap-1 uppercase tracking-wide font-medium hover:text-blue-600">
+        <span>{label}</span>
+        <span className={active ? "text-blue-600" : "text-gray-300"}>{active ? (sort.dir === "asc" ? "▲" : "▼") : "↕"}</span>
+      </button>
+    </th>
+  );
+}
+
+// "Pivot by" picker + expand/collapse controls for a section.
+function GroupBar({ options, value, onChange, groupCount, onExpandAll, onCollapseAll }) {
+  return (
+    <div className="px-4 py-2.5 border-b border-gray-100 flex flex-wrap items-center gap-2 bg-gray-50/60">
+      <label className="text-xs text-black font-semibold">Pivot by</label>
+      <select value={value} onChange={(e) => onChange(e.target.value)}
+        className="border border-gray-300 rounded-md px-2 py-1 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500">
+        <option value="none">None (flat list)</option>
+        {options.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+      </select>
+      {value !== "none" && (
+        <>
+          <span className="text-xs text-gray-500">{groupCount} group{groupCount === 1 ? "" : "s"}</span>
+          <IconButton onClick={onExpandAll} title="Expand every group">Expand all</IconButton>
+          <IconButton onClick={onCollapseAll} title="Collapse every group">Collapse all</IconButton>
+        </>
       )}
     </div>
   );
@@ -623,17 +648,76 @@ function TxStatusBadge({ row }) {
   return <Badge color="gray">{status}</Badge>;
 }
 
+// ─── pivot / sort configuration ───────────────────────────────────────────────
+
+const HIST_GROUPS = [
+  ["product", "Product"],
+  ["warehouse", "Warehouse"],
+  ["date", "Date"],
+  ["month", "Month"],
+];
+const HIST_GROUP_KEY = {
+  product:   (r) => r.name,
+  warehouse: (r) => r._warehouse,
+  date:      (r) => r.inventory_date,
+  month:     (r) => (r.inventory_date ?? "").slice(0, 7),
+};
+const HIST_COLS = [
+  ["Date", "inventory_date"], ["Product", "name"], ["Beg", "beg_bal"], ["Incoming", "incoming_bal"],
+  ["Outgoing", "outgoing_bal"], ["Current", "current_bal"], ["Actual", "actual_bal"], ["S/O", "loss"],
+  ["Warehouse", "_warehouse"], ["Recorded At", "created_at"],
+];
+
+const TX_GROUPS = [
+  ["product", "Product"],
+  ["warehouse", "Warehouse"],
+  ["type", "Type"],
+  ["source", "Source"],
+  ["status", "Status"],
+  ["monitoring", "Monitoring"],
+  ["representative", "Representative"],
+  ["staff", "Staff"],
+  ["supplier", "Supplier"],
+  ["date", "Date"],
+];
+const TX_GROUP_KEY = {
+  product:        (r) => r.product_name,
+  warehouse:      (r) => r._warehouse,
+  type:           (r) => (r.transaction_type === "count_correction" ? "Count correction" : "Stock movement"),
+  source:         (r) => (r.transaction_source === "manipulated" ? "Manual" : "Ordered"),
+  status:         (r) => statusLabel(getTxStatus(r)),
+  monitoring:     (r) => r.monitoring_employee,
+  representative: (r) => r.representative_employee,
+  staff:          (r) => r.staff_employee,
+  supplier:       (r) => r.supplier_name,
+  date:           (r) => fmtDateTimeCSV(r.created_at).slice(0, 10),
+};
+const TX_COLS = [
+  ["Created At", "created_at"], ["Finalized At", "finalized_at"], ["Product", "product_name"],
+  ["Type", "transaction_type"], ["Source", "transaction_source"], ["Status", "status"],
+  ["In", "incoming_bal"], ["Out", "outgoing_bal"], ["Actual", "actual_bal"], ["S/O", "loss"],
+  ["Monitoring", "monitoring_employee"], ["Representative", "representative_employee"], ["Staff", "staff_employee"],
+  ["Supplier", "supplier_name"], ["Warehouse", "_warehouse"],
+];
+function txGet(r, k) {
+  if (k === "status") return statusLabel(getTxStatus(r));
+  if (["incoming_bal", "outgoing_bal", "actual_bal", "loss"].includes(k)) return raw(r[k]);
+  return r[k] ?? "";
+}
+function histGet(r, k) {
+  if (["beg_bal", "incoming_bal", "outgoing_bal", "current_bal", "actual_bal", "loss"].includes(k)) return raw(r[k]);
+  return r[k] ?? "";
+}
+
 // ─── main page ────────────────────────────────────────────────────────────────
 
-const CATEGORIES = ["raw", "finished", "packaging"];
-const CATEGORY_LABELS = { raw: "Raw", finished: "Finished", packaging: "Packaging" };
+const CATEGORY_LABELS = { raw: "Raw", packaging: "Packaging" };
 
 export default function RecordsPage() {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
 
-  // Raw is now the default landing tab (was "finished").
+  // Raw is the default landing tab.
   const [tab, setTab] = useState("raw");
-  const [period, setPeriod] = useState("weekly");
 
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -643,10 +727,6 @@ export default function RecordsPage() {
   const wasOffline = useRef(false);
 
   // Monthly per-product summary table for the currently selected tab.
-  // Each row = one product: beg_bal is its balance on the 1st of the
-  // month, incoming/outgoing are summed across every finalized day this
-  // month, current_bal/actual_bal are taken from the most recent finalized
-  // day, and S/O (loss) is computed last as actual - current.
   const [monthlyRows, setMonthlyRows] = useState([]);
   const [summaryLoad, setSummaryLoad] = useState(true);
   const [summaryMonthLabel, setSummaryMonthLabel] = useState("");
@@ -657,12 +737,7 @@ export default function RecordsPage() {
   });
   const [summaryWeek, setSummaryWeek] = useState(0); // 0 = whole month, 1-5 = that week
 
-  // Monthly Summary From / To filter (same behaviour as the History / Tx Log
-  // From / To filter). The *Input values are what's typed in the date
-  // fields; the applied* values are what the summary is actually loaded
-  // with (set by Apply). When either applied value is set, the custom
-  // range replaces the Month / Week range. Picking a Month or Week again
-  // clears the custom range.
+  // Monthly Summary From / To filter (replaces Month / Week when applied).
   const [summaryFromInput, setSummaryFromInput] = useState("");
   const [summaryToInput, setSummaryToInput] = useState("");
   const [appliedSummaryFrom, setAppliedSummaryFrom] = useState("");
@@ -677,12 +752,8 @@ export default function RecordsPage() {
   const [txLoad, setTxLoad] = useState(false);
   const [txOpen, setTxOpen] = useState(true);
 
-  // Single map: inventory_id -> warehouse. Built straight off the live
-  // inventory table (raw_materials_inventory / finished_products_inventory /
-  // packaging_inventory), since that's exactly what inventory_id on both
-  // the *_inventory_history and *_transaction_log tables points to (see the
-  // *_inventory_id_fkey constraints). Used only as a fallback for rows that
-  // don't already carry their own `warehouse` value directly.
+  // inventory_id -> warehouse, used as a fallback for rows that don't carry
+  // their own `warehouse` value.
   const [inventoryWarehouseMap, setInventoryWarehouseMap] = useState({});
 
   const [histPage, setHistPage] = useState(1);
@@ -690,9 +761,20 @@ export default function RecordsPage() {
   const [summaryPage, setSummaryPage] = useState(1);
   const PAGE = 20;
 
+  // ── Sorting (one state per table) ──
+  const [sumSort, setSumSort]   = useState({ key: "name", dir: "asc" });
+  const [histSort, setHistSort] = useState({ key: "inventory_date", dir: "desc" });
+  const [txSort, setTxSort]     = useState({ key: "created_at", dir: "desc" });
+
+  // ── Pivoting (group-by) for History and Transaction Log ──
+  const [histGroup, setHistGroup] = useState("none");
+  const [txGroup, setTxGroup]     = useState("none");
+  const [openHistGroups, setOpenHistGroups] = useState(() => new Set());
+  const [openTxGroups, setOpenTxGroups]     = useState(() => new Set());
+
   // ── Pivot (per-product transaction history inside Monthly Summary) ──
-  const [pivotOpen, setPivotOpen] = useState(() => new Set()); // product ids that are expanded
-  const [pivotRows, setPivotRows] = useState([]);              // tx log rows for the current range
+  const [pivotOpen, setPivotOpen] = useState(() => new Set());
+  const [pivotRows, setPivotRows] = useState([]);
   const [pivotLoad, setPivotLoad] = useState(false);
   const pivotRequestId = useRef(0);
   const prevTabRef = useRef("raw");
@@ -700,12 +782,7 @@ export default function RecordsPage() {
   const tabRef = useRef("raw");
   tabRef.current = tab;
 
-  // Guards against race conditions: loadMonthlyProductSummary can get
-  // called multiple times in quick succession (mount, tab change, and the
-  // focus/visibilitychange refetch), and network responses can resolve
-  // out of order — an older, slower request can land AFTER a newer one and
-  // silently overwrite it with stale data. This ref tracks which call is
-  // the most recent one, so only its response is allowed to update state.
+  // Guards against out-of-order responses (see loadMonthlyProductSummary).
   const summaryRequestId = useRef(0);
 
   // ── offline detection ─────────────────────────────────────────────────────
@@ -783,7 +860,7 @@ export default function RecordsPage() {
       return {
         rangeFrom: dateStr(1),
         rangeTo: dateStr(daysInMonth),
-        label: new Date(year, month - 1, 1).toLocaleString(undefined, { month: "long", year: "numeric" }),
+        label: new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long", year: "numeric" }),
       };
     }
 
@@ -792,13 +869,12 @@ export default function RecordsPage() {
     return {
       rangeFrom: dateStr(Math.min(startDay, daysInMonth)),
       rangeTo: dateStr(endDay),
-      label: `Week ${week} of ${new Date(year, month - 1, 1).toLocaleString(undefined, { month: "long", year: "numeric" })} (${dateStr(startDay)} to ${dateStr(endDay)})`,
+      label: `Week ${week} of ${new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long", year: "numeric" })} (${dateStr(startDay)} to ${dateStr(endDay)})`,
     };
   }
 
   // Range used by the Monthly Summary and its pivot. A custom From / To
-  // (either one may be blank) wins over Month / Week. A blank From means
-  // "from the very beginning", a blank To means "up to today".
+  // (either one may be blank) wins over Month / Week.
   function getSummaryRange(monthValue, week, customFrom, customTo) {
     if (customFrom || customTo) {
       const rangeFrom = customFrom || "1970-01-01";
@@ -812,12 +888,9 @@ export default function RecordsPage() {
     return getMonthWeekRange(monthValue, week);
   }
 
-  // A product can exist in multiple warehouses (see raw_materials_warehouses
-  // etc. in the schema), which means the history table can have MULTIPLE
-  // rows for the same product on the same date — one per warehouse. Summing
-  // those into a single per-(product, date) total avoids picking an
-  // arbitrary single warehouse's row when we need "this product's balance
-  // on this date" as a whole.
+  // A product can exist in multiple warehouses, so the history table can have
+  // MULTIPLE rows for the same product on the same date. Summing those into a
+  // single per-(product, date) total avoids picking one warehouse's row.
   function aggregateByProductDate(rows) {
     const byKey = new Map(); // key = normalizedName|date
     rows.forEach((r) => {
@@ -847,33 +920,12 @@ export default function RecordsPage() {
     );
   }
 
-  // Builds one row per product for the given tab, scoped to the selected
-  // range (Month + Week, or a custom From / To):
-  //  - beg_bal    -> the PREVIOUS finalized day's actual_bal, summed across
-  //                  every warehouse (the last physically counted total
-  //                  before this range starts). Falls back to the summed
-  //                  stored beg_bal only if there's no earlier history at all.
-  //  - incoming   -> sum of incoming_bal across every finalized day AND every
-  //                  warehouse in range
-  //  - outgoing   -> sum of outgoing_bal across every finalized day AND every
-  //                  warehouse in range
-  //  - current_bal / actual_bal -> summed across every warehouse on the LAST
-  //                  date in range
-  //  - loss (S/O) -> computed last, as actual_bal - current_bal (signed:
-  //                  negative = shortage, positive = surplus)
   // Fetches ALL rows matching a query, looping in fixed-size pages until a
-  // page comes back short (i.e. we've hit the true end of the data).
-  // Needed because Supabase/PostgREST can enforce a server-side max-rows
-  // cap (configured per-project) that silently truncates results even when
-  // .range() is asked for more — a single .range(0, 9999) call is NOT
-  // guaranteed to return everything. This loop keeps requesting subsequent
-  // pages until nothing more comes back, so large history tables (many
-  // products × many warehouses × many days) never get silently cut off.
+  // page comes back short (Supabase can enforce a server-side max-rows cap).
   //
   // OFFLINE: every complete result is saved under `cacheKey`. When the
   // browser is offline (or a request fails with a network error) the saved
-  // copy is returned instead, so the page keeps showing the last data it
-  // loaded. Partial results from a failed load are never saved.
+  // copy is returned instead. Partial results from a failed load are never saved.
   async function fetchAllRows(buildQuery, cacheKey) {
     if (!isOnline()) {
       return (cacheKey && (await getCache(cacheKey))) || [];
@@ -886,15 +938,14 @@ export default function RecordsPage() {
       const { data, error } = await buildQuery().range(offset, offset + PAGE_SIZE - 1);
       if (error) {
         if (isNetworkError(error.message)) {
-          // Connection dropped: fall back to the saved copy, no console error.
           return (cacheKey && (await getCache(cacheKey))) || [];
         }
         console.error("[fetchAllRows] error:", error.message);
-        return all; // real query error: keep previous behaviour (partial, not cached)
+        return all;
       }
       const page = data || [];
       all = all.concat(page);
-      if (page.length < PAGE_SIZE) break; // short page = no more data left
+      if (page.length < PAGE_SIZE) break;
       offset += PAGE_SIZE;
     }
 
@@ -903,9 +954,6 @@ export default function RecordsPage() {
   }
 
   async function loadMonthlyProductSummary(whichTab, monthValue, week, customFrom = "", customTo = "") {
-    // Claim this call as the latest — any earlier in-flight call that
-    // resolves after this one will see its own id no longer matches and
-    // will skip updating state (see the check right before setMonthlyRows).
     const requestId = ++summaryRequestId.current;
 
     setSummaryLoad(true); setSummaryPage(1);
@@ -913,9 +961,8 @@ export default function RecordsPage() {
     const { rangeFrom, rangeTo, label } = getSummaryRange(monthValue, week, customFrom, customTo);
     setSummaryMonthLabel(label);
 
-    // Look up each product's actual_bal (summed across warehouses) from the
-    // LAST finalized date BEFORE this range starts. This becomes the
-    // range's beg_bal below.
+    // Each product's actual_bal (summed across warehouses) from the LAST
+    // finalized date BEFORE this range starts — becomes the range's beg_bal.
     const priorData = await fetchAllRows(() =>
       supabase
         .from(historyTable(whichTab))
@@ -929,9 +976,6 @@ export default function RecordsPage() {
     const priorActualByName = new Map();
     const priorDateByName = new Map();
     priorAggregated.forEach((r) => {
-      // Ascending order — last write per key wins, so this ends up being
-      // the most recent date BEFORE the range, per product, with all its
-      // warehouses already summed together.
       priorActualByName.set(r.normalizedName, r.actual_bal);
       priorDateByName.set(r.normalizedName, r.inventory_date);
     });
@@ -968,10 +1012,6 @@ export default function RecordsPage() {
       const acc = byProduct.get(key);
       acc.incoming += r.incoming_bal;
       acc.outgoing += r.outgoing_bal;
-      // Aggregated rows are in ascending date order, so the LAST time we
-      // see this product, its current_bal/actual_bal/name are from the
-      // LAST date in range (already summed across warehouses) — keep
-      // overwriting so it ends up "latest".
       acc.name = r.name;
       acc.current_bal = r.current_bal;
       acc.actual_bal = r.actual_bal;
@@ -981,9 +1021,7 @@ export default function RecordsPage() {
       .map((p) => ({ ...p, loss: p.actual_bal - p.current_bal })) // S/O computed last
       .sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "", undefined, { sensitivity: "base" }));
 
-    // Stale-response guard: if a newer call has been kicked off since this
-    // one started, discard this result instead of overwriting the newer
-    // (correct) state with old data.
+    // Stale-response guard.
     if (requestId !== summaryRequestId.current) return;
 
     setMonthlyRows(result);
@@ -1006,7 +1044,7 @@ export default function RecordsPage() {
 
   async function loadTxLog(whichTab, from, to) {
     setTxLoad(true); setTxPage(1);
-    // NOTE: removed_at filter intentionally omitted — we want ALL rows including
+    // removed_at filter intentionally omitted — we want ALL rows including
     // deleted / undone / reverted so the status badges are visible in the log.
     const data = await fetchAllRows(() => {
       let q = supabase.from(txLogTable(whichTab)).select("*")
@@ -1019,9 +1057,9 @@ export default function RecordsPage() {
     setTxLoad(false);
   }
 
-  // Loads the transaction log for the Monthly Summary's current range
-  // (Month / Week or custom From / To). Filtered per product on the client
-  // so expanding several products doesn't fire several queries.
+  // Loads the transaction log for the Monthly Summary's current range.
+  // Filtered per product on the client so expanding several products
+  // doesn't fire several queries.
   async function loadPivotTx(whichTab, monthValue, week, customFrom = "", customTo = "") {
     const requestId = ++pivotRequestId.current;
     setPivotLoad(true);
@@ -1056,8 +1094,18 @@ export default function RecordsPage() {
     setPivotOpen(next);
   }
 
-  // Pivot follows the Monthly Summary's filter (Month / Week or From / To).
-  // Tab change closes all pivots; a filter change reloads the open ones.
+  const allPivotOpen = monthlyRows.length > 0 && monthlyRows.every((p) => pivotOpen.has(p.id));
+  function togglePivotAll() {
+    if (allPivotOpen) {
+      setPivotOpen(new Set());
+      return;
+    }
+    if (pivotOpen.size === 0) loadPivotTx(tab, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
+    setPivotOpen(new Set(monthlyRows.map((p) => p.id)));
+  }
+
+  // Pivot follows the Monthly Summary's filter. Tab change closes all pivots;
+  // a filter change reloads the open ones.
   useEffect(() => {
     const tabChanged = prevTabRef.current !== tab;
     prevTabRef.current = tab;
@@ -1074,28 +1122,28 @@ export default function RecordsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo]);
 
-  // History, tx log, and warehouse map depend on the selected tab + the
-  // History/Tx Log date filter (dateFrom/dateTo).
+  // History, tx log, and warehouse map depend on the selected tab + date filter.
   useEffect(() => {
     loadWarehouseMap(tab);
     loadHistory(tab, dateFrom, dateTo);
     loadTxLog(tab, dateFrom, dateTo);
+    setOpenHistGroups(new Set());
+    setOpenTxGroups(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
-  // Monthly summary has its OWN filter (month + week-of-month, or a custom
-  // From / To), independent of the History/Tx Log date range above —
-  // reload whenever the tab or any part of that filter changes.
+  // Monthly summary has its OWN filter (month + week, or custom From / To).
   useEffect(() => {
     loadMonthlyProductSummary(tab, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo]);
 
-  // Records is a separate route from Inventory — if a finalize happens
-  // there while this page is already open/backgrounded, our React state
-  // has no way to know about it. Refetch everything whenever this tab
-  // regains browser focus, so switching back after finalizing elsewhere
-  // shows current data without needing a manual reload.
+  // Collapse groups whenever the pivot field changes.
+  useEffect(() => { setOpenHistGroups(new Set()); }, [histGroup]);
+  useEffect(() => { setOpenTxGroups(new Set()); }, [txGroup]);
+
+  // Refetch whenever this browser tab regains focus (a finalize may have
+  // happened on the Inventory page in the meantime).
   useEffect(() => {
     function handleFocus() {
       loadMonthlyProductSummary(tabRef.current, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
@@ -1125,7 +1173,6 @@ export default function RecordsPage() {
     loadTxLog(tab, "", "");
   }
 
-  // Monthly Summary From / To
   function applySummaryRange() {
     setAppliedSummaryFrom(summaryFromInput);
     setAppliedSummaryTo(summaryToInput);
@@ -1141,48 +1188,143 @@ export default function RecordsPage() {
     return inventoryWarehouseMap[row.inventory_id] ?? "—";
   }
 
-  // ── enriched rows ─────────────────────────────────────────────────────────
+  function toggleSet(setter, key) {
+    setter((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key); else next.add(key);
+      return next;
+    });
+  }
 
-  const enrichedHistRows = histRows.map((r) => ({
-    ...r,
-    _warehouse: resolveWarehouse(r),
-  }));
+  // ── enriched + sorted rows ────────────────────────────────────────────────
 
-  const enrichedTxRows = txRows.map((r) => ({
-    ...r,
-    _warehouse: resolveWarehouse(r),
-  }));
+  const enrichedHistRows = useMemo(
+    () => histRows.map((r) => ({ ...r, _warehouse: resolveWarehouse(r) })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [histRows, inventoryWarehouseMap]
+  );
+  const enrichedTxRows = useMemo(
+    () => txRows.map((r) => ({ ...r, _warehouse: resolveWarehouse(r) })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [txRows, inventoryWarehouseMap]
+  );
+
+  const sortedSummary = useMemo(
+    () => sortRows(monthlyRows, sumSort, (r, k) => (k === "name" ? r.name : raw(r[k]))),
+    [monthlyRows, sumSort]
+  );
+  const sortedHist = useMemo(
+    () => sortRows(enrichedHistRows, histSort, histGet),
+    [enrichedHistRows, histSort]
+  );
+  const sortedTx = useMemo(
+    () => sortRows(enrichedTxRows, txSort, txGet),
+    [enrichedTxRows, txSort]
+  );
+
+  const histGroups = useMemo(
+    () => (histGroup === "none" ? [] : groupRows(sortedHist, HIST_GROUP_KEY[histGroup])),
+    [sortedHist, histGroup]
+  );
+  const txGroups = useMemo(
+    () => (txGroup === "none" ? [] : groupRows(sortedTx, TX_GROUP_KEY[txGroup])),
+    [sortedTx, txGroup]
+  );
+
+  // Changing a sort jumps back to page 1.
+  useEffect(() => { setSummaryPage(1); }, [sumSort]);
+  useEffect(() => { setHistPage(1); }, [histSort]);
+  useEffect(() => { setTxPage(1); }, [txSort]);
 
   // ── print / export helpers ────────────────────────────────────────────────
 
   const printOpts = () => ({
     tab, dateFrom, dateTo,
-    histRows: enrichedHistRows.map((r) => ({ ...r, warehouse: r._warehouse })),
-    txRows: enrichedTxRows.map((r) => ({ ...r, warehouse: r._warehouse })),
-    active: null,
-    period,
+    histRows: sortedHist.map((r) => ({ ...r, warehouse: r._warehouse })),
+    txRows: sortedTx.map((r) => ({ ...r, warehouse: r._warehouse })),
     hasSupplier: hasSupplierCol(tab),
   });
 
   // ── derived ───────────────────────────────────────────────────────────────
 
-  const histSlice = enrichedHistRows.slice((histPage - 1) * PAGE, histPage * PAGE);
-  const histPages = Math.ceil(enrichedHistRows.length / PAGE);
-  const txSlice = enrichedTxRows.slice((txPage - 1) * PAGE, txPage * PAGE);
-  const txPages = Math.ceil(enrichedTxRows.length / PAGE);
-  const summarySlice = monthlyRows.slice((summaryPage - 1) * PAGE, summaryPage * PAGE);
-  const summaryPages = Math.ceil(monthlyRows.length / PAGE);
+  const histSlice = sortedHist.slice((histPage - 1) * PAGE, histPage * PAGE);
+  const histPages = Math.ceil(sortedHist.length / PAGE);
+  const txSlice = sortedTx.slice((txPage - 1) * PAGE, txPage * PAGE);
+  const txPages = Math.ceil(sortedTx.length / PAGE);
+  const summarySlice = sortedSummary.slice((summaryPage - 1) * PAGE, summaryPage * PAGE);
+  const summaryPages = Math.ceil(sortedSummary.length / PAGE);
 
-  // ── tx table headers ──────────────────────────────────────────────────────
+  const txCols = TX_COLS.filter(([, k]) => k !== "supplier_name" || hasSupplierCol(tab));
 
-  const txHeaders = [
-    "Created At", "Finalized At",
-    "Product", "Type", "Source", "Status",
-    "In", "Out", "Actual", "S/O",
-    "Monitoring", "Representative", "Staff",
-    ...(hasSupplierCol(tab) ? ["Supplier"] : []),
-    "Warehouse",
-  ];
+  // ── row renderers (shared by flat and grouped views) ──────────────────────
+
+  function renderHistRow(row) {
+    return (
+      <tr key={row.id} className="hover:bg-gray-50 transition-colors">
+        <td className="px-4 py-2.5 text-black whitespace-nowrap">{row.inventory_date}</td>
+        <td className="px-4 py-2.5 font-medium text-black">{row.name}</td>
+        <td className="px-4 py-2.5 text-black">{fmt(row.beg_bal)}</td>
+        <td className="px-4 py-2.5 text-green-600 font-medium">{fmt(row.incoming_bal)}</td>
+        <td className="px-4 py-2.5 text-red-500 font-medium">{fmt(row.outgoing_bal)}</td>
+        <td className="px-4 py-2.5 text-black font-semibold">{fmt(row.current_bal)}</td>
+        <td className="px-4 py-2.5 text-black">{fmt(row.actual_bal)}</td>
+        <td className="px-4 py-2.5">{renderLoss(row.loss)}</td>
+        <td className="px-4 py-2.5 text-black whitespace-nowrap">{row._warehouse}</td>
+        <td className="px-4 py-2.5 text-black whitespace-nowrap text-xs">{fmtDateTime(row.created_at)}</td>
+      </tr>
+    );
+  }
+
+  function renderTxRow(row) {
+    const status = getTxStatus(row);
+    const removed = isRemovedStatus(status);
+    const isManip = row.transaction_source === "manipulated";
+    const isCorr = row.transaction_type === "count_correction";
+    const dimClass = removed ? "opacity-50 line-through" : "";
+    const rowBg =
+      status === "deleted" ? "bg-red-50/40 border-l-4 border-red-300" :
+        status === "undone_item" ? "bg-gray-50/70 border-l-4 border-slate-300" :
+          status === "undone_session" ? "bg-gray-50/70 border-l-4 border-slate-300" :
+            status === "undone" ? "bg-gray-50/70 border-l-4 border-slate-300" :
+              status === "reverted" ? "bg-orange-50/40 border-l-4 border-orange-300" :
+                isCorr ? "bg-purple-50/30" : "";
+
+    return (
+      <tr key={row.id} className={`hover:bg-gray-50 transition-colors ${rowBg}`}>
+        <td className={`px-4 py-2.5 text-black whitespace-nowrap text-xs ${dimClass}`}>{fmtDateTime(row.created_at)}</td>
+        <td className={`px-4 py-2.5 text-black whitespace-nowrap text-xs ${dimClass}`}>{fmtDateTime(row.finalized_at)}</td>
+        <td className={`px-4 py-2.5 font-medium text-black ${dimClass}`}>{row.product_name}</td>
+        <td className="px-4 py-2.5">
+          <span className={dimClass}>
+            {isCorr ? <Badge color="purple">🔢 Count correction</Badge> : <Badge color="blue">Stock movement</Badge>}
+          </span>
+        </td>
+        <td className="px-4 py-2.5">
+          <span className={dimClass}>
+            {isManip ? <Badge color="amber">⚙ Manual</Badge> : <Badge color="gray">📋 Ordered</Badge>}
+          </span>
+        </td>
+        <td className="px-4 py-2.5"><TxStatusBadge row={row} /></td>
+        <td className={`px-4 py-2.5 text-green-600 font-medium ${dimClass}`}>
+          {Number(row.incoming_bal) > 0 ? fmt(row.incoming_bal) : <span className="text-gray-300">—</span>}
+        </td>
+        <td className={`px-4 py-2.5 text-red-500 font-medium ${dimClass}`}>
+          {Number(row.outgoing_bal) > 0 ? fmt(row.outgoing_bal) : <span className="text-gray-300">—</span>}
+        </td>
+        <td className={`px-4 py-2.5 text-black ${dimClass}`}>
+          {row.actual_bal != null ? fmt(row.actual_bal) : <span className="text-gray-300">—</span>}
+        </td>
+        <td className="px-4 py-2.5">{renderLoss(row.loss, dimClass)}</td>
+        <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.monitoring_employee ?? "—"}</td>
+        <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.representative_employee ?? "—"}</td>
+        <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.staff_employee ?? "—"}</td>
+        {hasSupplierCol(tab) && (
+          <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.supplier_name ?? "—"}</td>
+        )}
+        <td className={`px-4 py-2.5 text-black whitespace-nowrap ${dimClass}`}>{row._warehouse}</td>
+      </tr>
+    );
+  }
 
   // ── render ────────────────────────────────────────────────────────────────
 
@@ -1200,14 +1342,14 @@ export default function RecordsPage() {
         <div>
           <h1 className="text-xl font-bold text-gray-900">Records</h1>
           <p className="text-sm text-gray-500 mt-0.5">
-            Finalized history, transaction log, and inventory summaries
+            Finalized history, transaction log, and inventory summaries — click any column header to sort, or pivot a table by a field.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={() => exportAllCSV(
-              enrichedHistRows.map((r) => ({ ...r, warehouse: r._warehouse })),
-              enrichedTxRows.map((r) => ({ ...r, warehouse: r._warehouse })),
+              sortedHist.map((r) => ({ ...r, warehouse: r._warehouse })),
+              sortedTx.map((r) => ({ ...r, warehouse: r._warehouse })),
               tab
             )}
             disabled={histRows.length === 0 && txRows.length === 0}
@@ -1232,10 +1374,6 @@ export default function RecordsPage() {
           <button onClick={() => setTab("raw")}
             className={`px-4 py-1.5 text-sm font-medium transition-colors ${tab === "raw" ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
             Raw
-          </button>
-          <button onClick={() => setTab("finished")}
-            className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${tab === "finished" ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
-            Finished
           </button>
           <button onClick={() => setTab("packaging")}
             className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${tab === "packaging" ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
@@ -1267,11 +1405,7 @@ export default function RecordsPage() {
         </div>
       </div>
 
-      {/* Monthly per-product summary — one row per product for the selected
-          tab, with its OWN filter (Month + Week-of-month, or a custom
-          From / To) independent of the History/Tx Log date range below.
-          Beg Bal = balance before the range starts, Current/Actual Bal =
-          last day of the range. */}
+      {/* ── Monthly per-product summary ── */}
       <div className="mb-5">
         <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
           <SectionHeader
@@ -1283,13 +1417,13 @@ export default function RecordsPage() {
             actions={monthlyRows.length > 0 ? (
               <>
                 <IconButton
-                  onClick={() => exportMonthlySummaryCSV(monthlyRows, tab, summaryMonthLabel)}
+                  onClick={() => exportMonthlySummaryCSV(sortedSummary, tab)}
                   title="Export monthly summary as CSV"
                 >
                   ⬇ CSV
                 </IconButton>
                 <IconButton
-                  onClick={() => openMonthlySummaryPrint({ tab, monthLabel: summaryMonthLabel, rows: monthlyRows })}
+                  onClick={() => openMonthlySummaryPrint({ tab, monthLabel: summaryMonthLabel, rows: sortedSummary })}
                   title="Print monthly summary (dot matrix)"
                 >
                   🖨️ Print
@@ -1364,11 +1498,17 @@ export default function RecordsPage() {
                     <table className="w-full text-sm">
                       <thead>
                         <tr className="border-b border-gray-100 bg-gray-50">
-                          {["Product", "Beg Bal", "Incoming", "Outgoing", "Current Bal", "Actual Bal", "S/O", "Pivot"].map((h) => (
-                            <th key={h} className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wide whitespace-nowrap">
-                              {h}
-                            </th>
+                          {[["Product", "name"], ["Beg Bal", "beg_bal"], ["Incoming", "incoming"], ["Outgoing", "outgoing"],
+                            ["Current Bal", "current_bal"], ["Actual Bal", "actual_bal"], ["S/O", "loss"]].map(([label, k]) => (
+                            <SortTh key={k} label={label} k={k} sort={sumSort} onSort={(key) => setSumSort((s) => nextSort(s, key))} />
                           ))}
+                          <th className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wide whitespace-nowrap">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none" title="Pivot every product at once">
+                              <input type="checkbox" checked={allPivotOpen} onChange={togglePivotAll}
+                                className="h-3.5 w-3.5 accent-blue-600" />
+                              Pivot all
+                            </label>
+                          </th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-gray-50">
@@ -1511,16 +1651,14 @@ export default function RecordsPage() {
         <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
           <SectionHeader
             title="Finalized History"
-            count={enrichedHistRows.length}
+            count={sortedHist.length}
             countLabel="record"
             open={histOpen}
             onToggle={() => setHistOpen((v) => !v)}
-            actions={enrichedHistRows.length > 0 ? (
+            actions={sortedHist.length > 0 ? (
               <>
                 <IconButton
-                  onClick={() => exportHistoryCSV(
-                    enrichedHistRows.map((r) => ({ ...r, warehouse: r._warehouse })), tab
-                  )}
+                  onClick={() => exportHistoryCSV(sortedHist.map((r) => ({ ...r, warehouse: r._warehouse })), tab)}
                   title="Export history as CSV"
                 >
                   ⬇ CSV
@@ -1536,63 +1674,74 @@ export default function RecordsPage() {
           />
 
           {histOpen && (
-            histLoad ? (
-              <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
-            ) : enrichedHistRows.length === 0 ? (
-              <EmptyState message="No finalized history found. Finalize a day in Inventory to see records here." />
-            ) : (
-              <>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-gray-100 bg-gray-50">
-                        {["Date", "Product", "Beg", "Incoming", "Outgoing", "Current", "Actual", "S/O", "Warehouse", "Recorded At"].map((h) => (
-                          <th key={h} className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wide whitespace-nowrap">{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-50">
-                      {histSlice.map((row) => (
-                        <tr key={row.id} className="hover:bg-gray-50 transition-colors">
-                          <td className="px-4 py-2.5 text-black whitespace-nowrap">{row.inventory_date}</td>
-                          <td className="px-4 py-2.5 font-medium text-black">{row.name}</td>
-                          <td className="px-4 py-2.5 text-black">{fmt(row.beg_bal)}</td>
-                          <td className="px-4 py-2.5 text-green-600 font-medium">{fmt(row.incoming_bal)}</td>
-                          <td className="px-4 py-2.5 text-red-500 font-medium">{fmt(row.outgoing_bal)}</td>
-                          <td className="px-4 py-2.5 text-black font-semibold">{fmt(row.current_bal)}</td>
-                          <td className="px-4 py-2.5 text-black">{fmt(row.actual_bal)}</td>
-                          <td className="px-4 py-2.5">
-                            {/*
-                              Now trusts the stored `row.loss` column directly
-                              instead of recomputing actual_bal - current_bal
-                              here. This is safe because InventoryPage.js's
-                              runFinalize now writes loss using the exact same
-                              signed convention (actual - current) that
-                              renderLoss expects, so the stored value and the
-                              on-the-fly recompute are guaranteed to agree.
-                            */}
-                            {renderLoss(row.loss)}
-                          </td>
-                          <td className="px-4 py-2.5 text-black whitespace-nowrap">{row._warehouse}</td>
-                          <td className="px-4 py-2.5 text-black whitespace-nowrap text-xs">{fmtDateTime(row.created_at)}</td>
+            <>
+              <GroupBar
+                options={HIST_GROUPS}
+                value={histGroup}
+                onChange={setHistGroup}
+                groupCount={histGroups.length}
+                onExpandAll={() => setOpenHistGroups(new Set(histGroups.map((g) => g.key)))}
+                onCollapseAll={() => setOpenHistGroups(new Set())}
+              />
+
+              {histLoad ? (
+                <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
+              ) : sortedHist.length === 0 ? (
+                <EmptyState message="No finalized history found. Finalize a day in Inventory to see records here." />
+              ) : (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-gray-100 bg-gray-50">
+                          {HIST_COLS.map(([label, k]) => (
+                            <SortTh key={k} label={label} k={k} sort={histSort} onSort={(key) => setHistSort((s) => nextSort(s, key))} />
+                          ))}
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-                {histPages > 1 && (
-                  <div className="px-4 py-3 border-t border-gray-100 flex items-center justify-between text-xs text-black">
-                    <span>Page {histPage} of {histPages}</span>
-                    <div className="flex gap-1">
-                      <button onClick={() => setHistPage((p) => Math.max(1, p - 1))} disabled={histPage === 1}
-                        className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">←</button>
-                      <button onClick={() => setHistPage((p) => Math.min(histPages, p + 1))} disabled={histPage === histPages}
-                        className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">→</button>
-                    </div>
+                      </thead>
+                      <tbody className="divide-y divide-gray-50">
+                        {histGroup === "none"
+                          ? histSlice.map(renderHistRow)
+                          : histGroups.map((g) => {
+                            const open = openHistGroups.has(g.key);
+                            return (
+                              <Fragment key={g.key}>
+                                <tr onClick={() => toggleSet(setOpenHistGroups, g.key)}
+                                    className="bg-gray-100/70 hover:bg-gray-100 cursor-pointer">
+                                  <td colSpan={2} className="px-4 py-2 font-semibold text-black">
+                                    <span className="inline-block w-4 text-xs">{open ? "▼" : "▶"}</span>
+                                    {g.key}
+                                    <span className="ml-2 text-xs font-normal text-gray-500">{g.rows.length} record{g.rows.length === 1 ? "" : "s"}</span>
+                                  </td>
+                                  <td className="px-4 py-2"></td>
+                                  <td className="px-4 py-2 text-green-600 font-semibold">{fmt(sumBy(g.rows, (r) => r.incoming_bal))}</td>
+                                  <td className="px-4 py-2 text-red-500 font-semibold">{fmt(sumBy(g.rows, (r) => r.outgoing_bal))}</td>
+                                  <td className="px-4 py-2"></td>
+                                  <td className="px-4 py-2"></td>
+                                  <td className="px-4 py-2">{renderLoss(sumBy(g.rows, (r) => r.loss))}</td>
+                                  <td colSpan={2} className="px-4 py-2"></td>
+                                </tr>
+                                {open && g.rows.map(renderHistRow)}
+                              </Fragment>
+                            );
+                          })}
+                      </tbody>
+                    </table>
                   </div>
-                )}
-              </>
-            )
+                  {histGroup === "none" && histPages > 1 && (
+                    <div className="px-4 py-3 border-t border-gray-100 flex items-center justify-between text-xs text-black">
+                      <span>Page {histPage} of {histPages}</span>
+                      <div className="flex gap-1">
+                        <button onClick={() => setHistPage((p) => Math.max(1, p - 1))} disabled={histPage === 1}
+                          className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">←</button>
+                        <button onClick={() => setHistPage((p) => Math.min(histPages, p + 1))} disabled={histPage === histPages}
+                          className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">→</button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -1602,22 +1751,20 @@ export default function RecordsPage() {
         <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
           <SectionHeader
             title="Transaction Log"
-            count={enrichedTxRows.length}
+            count={sortedTx.length}
             countLabel="entr"
             open={txOpen}
             onToggle={() => setTxOpen((v) => !v)}
-            actions={enrichedTxRows.length > 0 ? (
+            actions={sortedTx.length > 0 ? (
               <>
                 <IconButton
-                  onClick={() => exportTxCSV(
-                    enrichedTxRows.map((r) => ({ ...r, warehouse: r._warehouse })), tab
-                  )}
+                  onClick={() => exportTxCSV(sortedTx.map((r) => ({ ...r, warehouse: r._warehouse })), tab)}
                   title="Export transaction log as CSV"
                 >
                   ⬇ CSV
                 </IconButton>
                 <IconButton
-                  onClick={() => openDotMatrixPrint({ ...printOpts(), histRows: [], active: null })}
+                  onClick={() => openDotMatrixPrint({ ...printOpts(), histRows: [] })}
                   title="Print transaction log (dot matrix)"
                 >
                   🖨️ Print
@@ -1627,115 +1774,72 @@ export default function RecordsPage() {
           />
 
           {txOpen && (
-            txLoad ? (
-              <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
-            ) : enrichedTxRows.length === 0 ? (
-              <EmptyState message="No transactions found for this period." />
-            ) : (
-              <>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b border-gray-100 bg-gray-50">
-                        {txHeaders.map((h) => (
-                          <th key={h} className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wide whitespace-nowrap">{h}</th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-gray-50">
-                      {txSlice.map((row) => {
-                        const status = getTxStatus(row);
-                        const removed = isRemovedStatus(status);
-                        const isManip = row.transaction_source === "manipulated";
-                        const isCorr = row.transaction_type === "count_correction";
-                        const dimClass = removed ? "opacity-50 line-through" : "";
-                        const rowBg =
-                          status === "deleted" ? "bg-red-50/40 border-l-4 border-red-300" :
-                            status === "undone_item" ? "bg-gray-50/70 border-l-4 border-slate-300" :
-                              status === "undone_session" ? "bg-gray-50/70 border-l-4 border-slate-300" :
-                                status === "undone" ? "bg-gray-50/70 border-l-4 border-slate-300" :
-                                  status === "reverted" ? "bg-orange-50/40 border-l-4 border-orange-300" :
-                                    isCorr ? "bg-purple-50/30" : "";
+            <>
+              <GroupBar
+                options={TX_GROUPS.filter(([k]) => k !== "supplier" || hasSupplierCol(tab))}
+                value={txGroup}
+                onChange={setTxGroup}
+                groupCount={txGroups.length}
+                onExpandAll={() => setOpenTxGroups(new Set(txGroups.map((g) => g.key)))}
+                onCollapseAll={() => setOpenTxGroups(new Set())}
+              />
 
-                        return (
-                          <tr key={row.id} className={`hover:bg-gray-50 transition-colors ${rowBg}`}>
-                            <td className={`px-4 py-2.5 text-black whitespace-nowrap text-xs ${dimClass}`}>
-                              {fmtDateTime(row.created_at)}
-                            </td>
-                            <td className={`px-4 py-2.5 text-black whitespace-nowrap text-xs ${dimClass}`}>
-                              {fmtDateTime(row.finalized_at)}
-                            </td>
-                            <td className={`px-4 py-2.5 font-medium text-black ${dimClass}`}>
-                              {row.product_name}
-                            </td>
-
-                            {/* Type */}
-                            <td className="px-4 py-2.5">
-                              <span className={dimClass}>
-                                {isCorr
-                                  ? <Badge color="purple">🔢 Count correction</Badge>
-                                  : <Badge color="blue">Stock movement</Badge>}
-                              </span>
-                            </td>
-
-                            {/* Source */}
-                            <td className="px-4 py-2.5">
-                              <span className={dimClass}>
-                                {isManip
-                                  ? <Badge color="amber">⚙ Manual</Badge>
-                                  : <Badge color="gray">📋 Ordered</Badge>}
-                              </span>
-                            </td>
-
-                            {/* Status — 6-state badge */}
-                            <td className="px-4 py-2.5">
-                              <TxStatusBadge row={row} />
-                            </td>
-
-                            <td className={`px-4 py-2.5 text-green-600 font-medium ${dimClass}`}>
-                              {Number(row.incoming_bal) > 0 ? fmt(row.incoming_bal) : <span className="text-gray-300">—</span>}
-                            </td>
-                            <td className={`px-4 py-2.5 text-red-500 font-medium ${dimClass}`}>
-                              {Number(row.outgoing_bal) > 0 ? fmt(row.outgoing_bal) : <span className="text-gray-300">—</span>}
-                            </td>
-                            <td className={`px-4 py-2.5 text-black ${dimClass}`}>
-                              {row.actual_bal != null ? fmt(row.actual_bal) : <span className="text-gray-300">—</span>}
-                            </td>
-                            <td className="px-4 py-2.5">
-                              {/*
-                                Same signed convention as the Finalized History
-                                column above and as TransactionLogsTable.js —
-                                row.loss < 0 -> shortage (red), > 0 -> surplus
-                                (green), 0 -> dash.
-                              */}
-                              {renderLoss(row.loss, dimClass)}
-                            </td>
-                            <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.monitoring_employee ?? "—"}</td>
-                            <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.representative_employee ?? "—"}</td>
-                            <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.staff_employee ?? "—"}</td>
-                            {hasSupplierCol(tab) && (
-                              <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.supplier_name ?? "—"}</td>
-                            )}
-                            <td className={`px-4 py-2.5 text-black whitespace-nowrap ${dimClass}`}>{row._warehouse}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                {txPages > 1 && (
-                  <div className="px-4 py-3 border-t border-gray-100 flex items-center justify-between text-xs text-black">
-                    <span>Page {txPage} of {txPages}</span>
-                    <div className="flex gap-1">
-                      <button onClick={() => setTxPage((p) => Math.max(1, p - 1))} disabled={txPage === 1}
-                        className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">←</button>
-                      <button onClick={() => setTxPage((p) => Math.min(txPages, p + 1))} disabled={txPage === txPages}
-                        className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">→</button>
-                    </div>
+              {txLoad ? (
+                <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
+              ) : sortedTx.length === 0 ? (
+                <EmptyState message="No transactions found for this period." />
+              ) : (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b border-gray-100 bg-gray-50">
+                          {txCols.map(([label, k]) => (
+                            <SortTh key={k} label={label} k={k} sort={txSort} onSort={(key) => setTxSort((s) => nextSort(s, key))} />
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-50">
+                        {txGroup === "none"
+                          ? txSlice.map(renderTxRow)
+                          : txGroups.map((g) => {
+                            const open = openTxGroups.has(g.key);
+                            return (
+                              <Fragment key={g.key}>
+                                <tr onClick={() => toggleSet(setOpenTxGroups, g.key)}
+                                    className="bg-gray-100/70 hover:bg-gray-100 cursor-pointer">
+                                  <td colSpan={6} className="px-4 py-2 font-semibold text-black">
+                                    <span className="inline-block w-4 text-xs">{open ? "▼" : "▶"}</span>
+                                    {g.key}
+                                    <span className="ml-2 text-xs font-normal text-gray-500">{g.rows.length} entr{g.rows.length === 1 ? "y" : "ies"}</span>
+                                  </td>
+                                  <td className="px-4 py-2 text-green-600 font-semibold">{fmt(sumBy(g.rows, (r) => r.incoming_bal))}</td>
+                                  <td className="px-4 py-2 text-red-500 font-semibold">{fmt(sumBy(g.rows, (r) => r.outgoing_bal))}</td>
+                                  <td className="px-4 py-2"></td>
+                                  <td className="px-4 py-2">{renderLoss(sumBy(g.rows, (r) => r.loss))}</td>
+                                  <td colSpan={txCols.length - 10} className="px-4 py-2"></td>
+                                </tr>
+                                {open && g.rows.map(renderTxRow)}
+                              </Fragment>
+                            );
+                          })}
+                      </tbody>
+                    </table>
                   </div>
-                )}
-              </>
-            )
+                  {txGroup === "none" && txPages > 1 && (
+                    <div className="px-4 py-3 border-t border-gray-100 flex items-center justify-between text-xs text-black">
+                      <span>Page {txPage} of {txPages}</span>
+                      <div className="flex gap-1">
+                        <button onClick={() => setTxPage((p) => Math.max(1, p - 1))} disabled={txPage === 1}
+                          className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">←</button>
+                        <button onClick={() => setTxPage((p) => Math.min(txPages, p + 1))} disabled={txPage === txPages}
+                          className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors">→</button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </>
           )}
         </div>
       </div>

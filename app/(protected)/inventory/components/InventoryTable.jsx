@@ -16,8 +16,9 @@ function warehouseStyle(name) {
 const DEFAULT_LOW_STOCK_VALUE = 10;
 
 export default function InventoryTable({ items, loading, onSelect, isFinalized, warehouseFilter, tab }) {
-  // Finished Products use Incoming / Load / Return (load_bal, return_bal).
+  // Finished Products use Incoming / Load / Return / BO (load_bal, return_bal, bo_bal).
   // Raw Materials and Packaging keep Incoming / Outgoing (outgoing_bal).
+  // BO (bad order) is tracked only and is NOT counted in Current.
   const isFinished = tab === "finished";
   const outCol     = isFinished ? "load_bal" : "outgoing_bal";
   const outLabel   = isFinished ? "Load" : "Outgoing";
@@ -53,6 +54,9 @@ export default function InventoryTable({ items, loading, onSelect, isFinalized, 
             {isFinished && (
               <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Return</th>
             )}
+            {isFinished && (
+              <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500" title="Bad Order: tracked only, not counted in Current">BO</th>
+            )}
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Current</th>
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Actual</th>
             <th className="text-right px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">S/O</th>
@@ -70,6 +74,7 @@ export default function InventoryTable({ items, loading, onSelect, isFinalized, 
             // offline snapshot (saved before the rename) still renders.
             const outValue    = Number(item[outCol] ?? item.outgoing_bal ?? 0);
             const returnValue = Number(item.return_bal ?? 0);
+            const boValue     = Number(item.bo_bal ?? 0);
 
             // Loss/excess: recomputed directly from current_bal vs actual_bal
             // rather than trusting item.loss, since the stored/live "loss"
@@ -138,6 +143,11 @@ export default function InventoryTable({ items, loading, onSelect, isFinalized, 
                 {isFinished && (
                   <td className="px-4 py-3 text-right font-semibold text-green-600">
                     {returnValue > 0 ? `+${returnValue}` : returnValue}
+                  </td>
+                )}
+                {isFinished && (
+                  <td className="px-4 py-3 text-right font-semibold text-amber-600" title="Bad Order: not counted in Current">
+                    {boValue}
                   </td>
                 )}
                 <td className="px-4 py-3 text-right">

@@ -7,7 +7,11 @@ import TransactionCalendar from "./components/TransactionalCalendar";
 const PRODUCT_TYPE = { RAW: "raw", FINISHED: "finished", PACKAGING: "packaging" };
 
 const RAW_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, supplier_name, product_name, warehouse, incoming_bal, outgoing_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
-const FIN_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, product_name, warehouse, incoming_bal, outgoing_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
+// Finished Products store outgoing stock in `load_bal` and also have `return_bal`
+// (the old select asked for `outgoing_bal`, which that table no longer has).
+// `load_bal` is copied into `outgoing_bal` right after fetching so the rest of
+// this page works unchanged — see normalizeFinished() below.
+const FIN_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, agent_employee, product_name, warehouse, incoming_bal, load_bal, return_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
 
 // packaging_transaction_log has the same columns as raw_materials_transaction_log
 // (including supplier_name), so it reuses RAW_SELECT.
@@ -16,6 +20,10 @@ const TX_CONFIG = {
   finished: { table: "finished_products_transaction_log", select: FIN_SELECT, hasSupplier: false, label: "Finished Products", inv: "finished_products_inventory", hist: "finished_products_inventory_history" },
   packaging: { table: "packaging_transaction_log", select: RAW_SELECT, hasSupplier: true, label: "Packaging", inv: "packaging_inventory", hist: "packaging_inventory_history" },
 };
+
+function normalizeFinished(rows) {
+  return rows.map((r) => ({ ...r, outgoing_bal: r.load_bal ?? 0 }));
+}
 
 function pad(n) { return n.toString().padStart(2, "0"); }
 function toDateString(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; }
@@ -91,7 +99,7 @@ function exportTxCSV(rows, productType, hasSupplier) {
       r.transaction_type === "count_correction" ? "Count correction" : "Stock movement",
       r.transaction_source === "manipulated" ? "Manual" : "Ordered",
       statusLabel(status),
-      r.incoming_bal ?? "", r.outgoing_bal ?? "",
+      (r.incoming_bal ?? 0) + (r.return_bal ?? 0) || "", r.outgoing_bal ?? "",
       r.balance_before, r.balance_after,
       r.actual_bal ?? "", r.loss ?? "",
       r.monitoring_employee ?? "", r.representative_employee ?? "", r.staff_employee ?? "",
@@ -141,7 +149,7 @@ function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, rows,
         col(r.transaction_type === "count_correction" ? "Count corr." : "Stock move", 14) +
         col(r.transaction_source === "manipulated" ? "Manual" : "Ordered", 12) +
         col(statusLabel(status), 16) +
-        col(r.incoming_bal ?? "", 7, "right") + col(r.outgoing_bal ?? "", 7, "right") +
+        col((r.incoming_bal ?? 0) + (r.return_bal ?? 0) || "", 7, "right") + col(r.outgoing_bal ?? "", 7, "right") +
         col(r.balance_before, 10, "right") + col(r.balance_after, 10, "right") +
         col(r.actual_bal ?? "", 8, "right") + col(r.loss ?? "", 8, "right") +
         (hasSupplier ? col(r.supplier_name ?? "", 14) : "")
@@ -189,10 +197,12 @@ function IconButton({ onClick, title, children, disabled = false }) {
   );
 }
 
-export default function TransactionLogsTable() {
+// `lockedType` pins the page to one product type and hides the type switcher
+// (used when this page is embedded as a tab, e.g. in Deliveries).
+export default function TransactionLogsTable({ lockedType = null }) {
   const supabase = useMemo(() => createClient(), []);
 
-  const [productType, setProductType] = useState(PRODUCT_TYPE.RAW);
+  const [productType, setProductType] = useState(lockedType ?? PRODUCT_TYPE.RAW);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -264,6 +274,9 @@ export default function TransactionLogsTable() {
         from += PAGE_SIZE;
       }
 
+      // Finished Products: map load_bal -> outgoing_bal (see FIN_SELECT note).
+      if (productType === PRODUCT_TYPE.FINISHED) data = normalizeFinished(data);
+
       const responsibleIds = [...new Set((data ?? []).map((r) => r.created_by).filter(Boolean))];
       let emailById = {};
       if (responsibleIds.length > 0) {
@@ -317,7 +330,8 @@ export default function TransactionLogsTable() {
           };
         }
 
-        const delta = (row.incoming_bal ?? 0) - (row.outgoing_bal ?? 0);
+        // Returns (Finished Products only) put stock back, like incoming.
+        const delta = (row.incoming_bal ?? 0) + (row.return_bal ?? 0) - (row.outgoing_bal ?? 0);
         const after = before + delta;
         periodState[invId] = { period, balance: after };
 
@@ -370,6 +384,7 @@ export default function TransactionLogsTable() {
     if ((row.transaction_type ?? "stock_movement") === "count_correction") return "none";
     if ((row.incoming_bal ?? 0) > 0) return "incoming";
     if ((row.outgoing_bal ?? 0) > 0) return "outgoing";
+    if ((row.return_bal ?? 0) > 0) return "return";
     return "none";
   }
 
@@ -402,7 +417,7 @@ export default function TransactionLogsTable() {
     if (!q) return true;
     const { date, time } = formatDateTime(r.created_at);
     const stockType = getStockType(r);
-    const qty = stockType === "incoming" ? r.incoming_bal : stockType === "outgoing" ? r.outgoing_bal : null;
+    const qty = stockType === "incoming" ? r.incoming_bal : stockType === "outgoing" ? r.outgoing_bal : stockType === "return" ? r.return_bal : null;
     const source = r.transaction_source ?? "ordered";
     const txType = r.transaction_type ?? "stock_movement";
     const status = getTxStatus(r);
@@ -413,6 +428,7 @@ export default function TransactionLogsTable() {
       r.monitoring_employee,
       r.representative_employee,
       r.staff_employee ?? null,
+      r.agent_employee ?? null,
       r.supplier_name ?? null,
       r.responsible_email ?? null,
       stockType,
@@ -479,28 +495,32 @@ export default function TransactionLogsTable() {
       </div>
 
       <div className="flex flex-wrap items-center gap-2 mb-5 p-3 bg-white border border-gray-200 rounded-lg shadow-sm">
-        <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
-          <button
-            onClick={() => setProductType(PRODUCT_TYPE.RAW)}
-            className={`px-4 py-1.5 text-sm font-medium transition-colors ${productType === PRODUCT_TYPE.RAW ? "bg-gray-900 text-white" : "bg-white text-gray-600 hover:bg-gray-50"}`}
-          >
-            Raw Materials
-          </button>
-          <button
-            onClick={() => setProductType(PRODUCT_TYPE.FINISHED)}
-            className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${productType === PRODUCT_TYPE.FINISHED ? "bg-gray-900 text-white" : "bg-white text-gray-600 hover:bg-gray-50"}`}
-          >
-            Finished Products
-          </button>
-          <button
-            onClick={() => setProductType(PRODUCT_TYPE.PACKAGING)}
-            className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${productType === PRODUCT_TYPE.PACKAGING ? "bg-gray-900 text-white" : "bg-white text-gray-600 hover:bg-gray-50"}`}
-          >
-            Packaging
-          </button>
-        </div>
+        {!lockedType && (
+          <>
+            <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
+              <button
+                onClick={() => setProductType(PRODUCT_TYPE.RAW)}
+                className={`px-4 py-1.5 text-sm font-medium transition-colors ${productType === PRODUCT_TYPE.RAW ? "bg-gray-900 text-white" : "bg-white text-gray-600 hover:bg-gray-50"}`}
+              >
+                Raw Materials
+              </button>
+              <button
+                onClick={() => setProductType(PRODUCT_TYPE.FINISHED)}
+                className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${productType === PRODUCT_TYPE.FINISHED ? "bg-gray-900 text-white" : "bg-white text-gray-600 hover:bg-gray-50"}`}
+              >
+                Finished Products
+              </button>
+              <button
+                onClick={() => setProductType(PRODUCT_TYPE.PACKAGING)}
+                className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${productType === PRODUCT_TYPE.PACKAGING ? "bg-gray-900 text-white" : "bg-white text-gray-600 hover:bg-gray-50"}`}
+              >
+                Packaging
+              </button>
+            </div>
 
-        <div className="w-px h-6 bg-gray-200 mx-0.5" />
+            <div className="w-px h-6 bg-gray-200 mx-0.5" />
+          </>
+        )}
 
         <TransactionCalendar
           productType={productType}
@@ -641,9 +661,11 @@ export default function TransactionLogsTable() {
                   const { date, time } = formatDateTime(row.created_at);
                   const isIncoming = stockType === "incoming";
                   const isOutgoing = stockType === "outgoing";
+                  const isReturn = stockType === "return";
+                  const isPlus = isIncoming || isReturn; // adds stock
                   const isCorrection = (row.transaction_type ?? "stock_movement") === "count_correction";
                   const isManipulated = (row.transaction_source ?? "ordered") === "manipulated";
-                  const qty = isIncoming ? row.incoming_bal : isOutgoing ? row.outgoing_bal : null;
+                  const qty = isIncoming ? row.incoming_bal : isOutgoing ? row.outgoing_bal : isReturn ? row.return_bal : null;
                   const status = getTxStatus(row);
                   const isRemoved = isRemovedStatus(status);
 
@@ -683,6 +705,8 @@ export default function TransactionLogsTable() {
                             <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-green-50 text-green-700">↓ Incoming</span>
                           ) : isOutgoing ? (
                             <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-red-50 text-red-700">↑ Outgoing</span>
+                          ) : isReturn ? (
+                            <span className="text-xs font-semibold px-2 py-0.5 rounded-md bg-green-50 text-green-700">↩ Return</span>
                           ) : (
                             <span className="text-xs text-gray-400">—</span>
                           )}
@@ -701,8 +725,8 @@ export default function TransactionLogsTable() {
                       {/* Qty changed */}
                       <td className="px-4 py-3">
                         {!isCorrection && qty != null ? (
-                          <span className={`font-semibold ${isRemoved ? "opacity-50 line-through" : isIncoming ? "text-green-600" : "text-red-600"}`}>
-                            {isIncoming ? `+${qty}` : `-${qty}`}
+                          <span className={`font-semibold ${isRemoved ? "opacity-50 line-through" : isPlus ? "text-green-600" : "text-red-600"}`}>
+                            {isPlus ? `+${qty}` : `-${qty}`}
                           </span>
                         ) : (
                           <span className="text-gray-300">—</span>
@@ -724,7 +748,7 @@ export default function TransactionLogsTable() {
                           </span>
                         ) : (
                           <div className="flex items-center gap-1.5">
-                            <span className={`font-mono text-xs font-semibold px-2 py-0.5 rounded-md ${isIncoming ? "bg-green-50 text-green-700" : isOutgoing ? "bg-red-50 text-red-700" : "bg-gray-100 text-gray-600"}`}>
+                            <span className={`font-mono text-xs font-semibold px-2 py-0.5 rounded-md ${isPlus ? "bg-green-50 text-green-700" : isOutgoing ? "bg-red-50 text-red-700" : "bg-gray-100 text-gray-600"}`}>
                               {row.balance_after}
                             </span>
                             {row.balance_after <= 0 && (
