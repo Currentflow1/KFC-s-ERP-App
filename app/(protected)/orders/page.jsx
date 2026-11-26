@@ -190,14 +190,14 @@ function SearchableSelect({ label, value, options, onChange, placeholder, disabl
         <button type="button" disabled={disabled}
           onClick={() => { if (!disabled) setOpen((p) => !p); setQuery(""); }}
           className={`w-full flex items-center justify-between rounded-md border px-3 py-1.5 text-sm text-left transition-colors ${
-            disabled ? "bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed"
+            disabled ? "bg-gray-100 text-black border-gray-200 cursor-not-allowed"
                      : "bg-white border-gray-200 text-black hover:border-blue-400 focus:outline-none"
           }`}>
-          <span className={value ? "text-black" : "text-gray-500"}>
+          <span className={value ? "text-black" : "text-black"}>
             {value || placeholder || `Select ${label}…`}
           </span>
           <span className="flex items-center gap-1 ml-2 shrink-0">
-            {value && !disabled && <span onClick={clear} className="text-black hover:text-gray-600 text-xs cursor-pointer px-1">✕</span>}
+            {value && !disabled && <span onClick={clear} className="text-black hover:text-black text-xs cursor-pointer px-1">✕</span>}
             <span className="text-black text-xs">{open ? "▲" : "▼"}</span>
           </span>
         </button>
@@ -205,7 +205,7 @@ function SearchableSelect({ label, value, options, onChange, placeholder, disabl
           <div className="absolute z-50 mt-1 w-full bg-white border border-gray-200 rounded-lg shadow-lg">
             <div className="p-2 border-b border-gray-100">
               <input autoFocus type="text" value={query} onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search…" className="w-full text-sm px-2 py-1.5 border border-gray-200 rounded-md text-black focus:outline-none focus:ring-2 focus:ring-blue-500" />
+                placeholder="Search…" className="placeholder:text-black w-full text-sm px-2 py-1.5 border border-gray-200 rounded-md text-black focus:outline-none focus:ring-2 focus:ring-blue-500" />
             </div>
             <ul className="max-h-48 overflow-y-auto">
               {filtered.length === 0
@@ -1088,7 +1088,7 @@ export default function OrderTable({ lockedType = null }) {
 
       <div className="mb-5">
         <h1 className="text-xl font-semibold text-black">Order Table</h1>
-        <p className="text-sm text-gray-500 mt-0.5">Pending orders — applied to inventory permanently on Finalize Day.</p>
+        <p className="text-sm text-black mt-0.5">Pending orders — applied to inventory permanently on Finalize Day.</p>
       </div>
 
       {offline && (
@@ -1250,27 +1250,27 @@ export default function OrderTable({ lockedType = null }) {
               <div className="grid grid-cols-2 gap-2">
                 <div className="flex flex-col gap-0.5">
                   <input type="number" min="0" step="1" placeholder="0" disabled={isFinalized}
-                    className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
+                    className="placeholder:text-black rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-black disabled:cursor-not-allowed"
                     value={formData.bags}
                     onChange={(e) => setFormData((p) => ({ ...p, bags: e.target.value }))} />
-                  <span className="text-xs text-gray-500">Bags ({pcsPerBag} pcs each)</span>
+                  <span className="text-xs text-black">Bags ({pcsPerBag} pcs each)</span>
                 </div>
                 <div className="flex flex-col gap-0.5">
                   <input type="number" min="0" step="1" placeholder="0" disabled={isFinalized}
-                    className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
+                    className="placeholder:text-black rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-black disabled:cursor-not-allowed"
                     value={formData.qty}
                     onChange={(e) => setFormData((p) => ({ ...p, qty: e.target.value }))} />
-                  <span className="text-xs text-gray-500">Pieces (butal)</span>
+                  <span className="text-xs text-black">Pieces (butal)</span>
                 </div>
               </div>
             ) : (
               <input type="number" min="0" step="1" placeholder="0" disabled={isFinalized}
-                className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
+                className="placeholder:text-black rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-black disabled:cursor-not-allowed"
                 value={formData.qty}
                 onChange={(e) => setFormData((p) => ({ ...p, qty: e.target.value }))} />
             )}
             {canUseBags && totalQty > 0 && (
-              <span className="text-xs text-gray-600">
+              <span className="text-xs text-black">
                 {bagsEntered} {bagsEntered === 1 ? "bag" : "bags"} × {pcsPerBag} = {bagPieces.toLocaleString()} pcs
                 {piecesEntered > 0 ? ` + ${piecesEntered.toLocaleString()} pcs` : ""}
                 {" "}= <span className="font-semibold">{totalQty.toLocaleString()} pcs total</span>
@@ -1293,9 +1293,9 @@ export default function OrderTable({ lockedType = null }) {
         <div className="flex flex-wrap items-center gap-3 p-3 border-b border-gray-200 bg-gray-50">
           <input type="text" value={search} onChange={(e) => setSearch(e.target.value)}
             placeholder="Search products…"
-            className="w-full max-w-xs border border-gray-200 rounded-md px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500" />
+            className="placeholder:text-black w-full max-w-xs border border-gray-200 rounded-md px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500" />
           {search && (
-            <button onClick={() => setSearch("")} className="text-sm text-black hover:text-gray-600 transition-colors">Clear</button>
+            <button onClick={() => setSearch("")} className="text-sm text-black hover:text-black transition-colors">Clear</button>
           )}
 
           <WarehouseMultiSelect
@@ -1427,7 +1427,7 @@ export default function OrderTable({ lockedType = null }) {
                           <span className="text-black">
                             {row[qtyCol]}
                             {breakdown && (
-                              <span className="block text-xs text-gray-400">{breakdown}</span>
+                              <span className="block text-xs text-black">{breakdown}</span>
                             )}
                           </span>
                         )}
