@@ -50,6 +50,9 @@ function renderLoss(lossVal, dimClass = "") {
   return <span className="text-gray-300">—</span>;
 }
 
+// Case/space-insensitive key used to match a product across all three tables.
+function productKey(name) { return (name ?? "").trim().toLowerCase(); }
+
 function fmtDateTime(val) {
   if (!val) return "—";
   const d = new Date(val);
@@ -282,7 +285,7 @@ function col(value, width, align = "left") {
   return align === "right" ? s.padStart(width) : s.padEnd(width);
 }
 
-function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSupplier }) {
+function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSupplier, product }) {
   const W = 132;
   const divider = "-".repeat(W);
   const title = `INVENTORY RECORDS — ${tab.toUpperCase()}`;
@@ -296,6 +299,7 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSuppli
   const lines = [];
   lines.push(title.padStart(Math.floor((W + title.length) / 2)));
   lines.push(filter);
+  if (product) lines.push(`Product: ${product}`);
   lines.push("");
 
   // history
@@ -405,7 +409,7 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSuppli
 </html>`;
 }
 
-function buildMonthlySummaryHTML({ tab, monthLabel, rows }) {
+function buildMonthlySummaryHTML({ tab, monthLabel, rows, product }) {
   const W = 110;
   const divider = "-".repeat(W);
   const title = `MONTHLY SUMMARY — ${tab.toUpperCase()}`;
@@ -413,6 +417,7 @@ function buildMonthlySummaryHTML({ tab, monthLabel, rows }) {
   const lines = [];
   lines.push(title.padStart(Math.floor((W + title.length) / 2)));
   lines.push(monthLabel || "");
+  if (product) lines.push(`Product: ${product}`);
   lines.push("");
   lines.push(
     col("Product", 30) +
@@ -721,6 +726,12 @@ export default function RecordsPage() {
 
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+
+  // Product search ("" = all products). Applies to all three tables.
+  // exact = the text is a full product name, so only that product matches
+  // (e.g. "Sugar" won't also show "Brown Sugar").
+  const [productSearch, setProductSearch] = useState({ text: "", exact: false });
+  const productQuery = productKey(productSearch.text);
 
   // Offline: data comes from the last saved copy instead of the server.
   const [offline, setOffline] = useState(false);
@@ -1094,16 +1105,6 @@ export default function RecordsPage() {
     setPivotOpen(next);
   }
 
-  const allPivotOpen = monthlyRows.length > 0 && monthlyRows.every((p) => pivotOpen.has(p.id));
-  function togglePivotAll() {
-    if (allPivotOpen) {
-      setPivotOpen(new Set());
-      return;
-    }
-    if (pivotOpen.size === 0) loadPivotTx(tab, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
-    setPivotOpen(new Set(monthlyRows.map((p) => p.id)));
-  }
-
   // Pivot follows the Monthly Summary's filter. Tab change closes all pivots;
   // a filter change reloads the open ones.
   useEffect(() => {
@@ -1183,6 +1184,19 @@ export default function RecordsPage() {
     setAppliedSummaryFrom(""); setAppliedSummaryTo("");
   }
 
+  function changeProductSearch(text) {
+    const key = productKey(text);
+    setProductSearch({ text, exact: productOptions.some(([k]) => k === key) });
+    setSummaryPage(1); setHistPage(1); setTxPage(1);
+  }
+
+  // Product lists differ per tab, so switching tabs clears the product filter.
+  function switchTab(next) {
+    if (next === tab) return;
+    changeProductSearch("");
+    setTab(next);
+  }
+
   function resolveWarehouse(row) {
     if (row.warehouse) return row.warehouse;
     return inventoryWarehouseMap[row.inventory_id] ?? "—";
@@ -1209,18 +1223,62 @@ export default function RecordsPage() {
     [txRows, inventoryWarehouseMap]
   );
 
+  // Every product present in the currently loaded data: normalized key -> name.
+  const productOptions = useMemo(() => {
+    const map = new Map();
+    const add = (name) => {
+      const key = productKey(name);
+      if (key && !map.has(key)) map.set(key, name.trim());
+    };
+    monthlyRows.forEach((r) => add(r.name));
+    histRows.forEach((r) => add(r.name));
+    txRows.forEach((r) => add(r.product_name));
+    return Array.from(map.entries()).sort((a, b) => cmp(a[1], b[1]));
+  }, [monthlyRows, histRows, txRows]);
+
+  function matchesProduct(name) {
+    if (!productQuery) return true;
+    const key = productKey(name);
+    return productSearch.exact ? key === productQuery : key.includes(productQuery);
+  }
+
+  const matchCount = productQuery ? productOptions.filter(([, name]) => matchesProduct(name)).length : 0;
+
+  // Shown in empty states and printout headers.
+  const productLabel = !productQuery
+    ? ""
+    : productSearch.exact
+      ? (productOptions.find(([key]) => key === productQuery)?.[1] ?? productSearch.text.trim())
+      : `matching "${productSearch.text.trim()}"`;
+
   const sortedSummary = useMemo(
-    () => sortRows(monthlyRows, sumSort, (r, k) => (k === "name" ? r.name : raw(r[k]))),
-    [monthlyRows, sumSort]
+    () => sortRows(monthlyRows.filter((r) => matchesProduct(r.name)), sumSort, (r, k) => (k === "name" ? r.name : raw(r[k]))),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [monthlyRows, sumSort, productQuery, productSearch.exact]
   );
   const sortedHist = useMemo(
-    () => sortRows(enrichedHistRows, histSort, histGet),
-    [enrichedHistRows, histSort]
+    () => sortRows(enrichedHistRows.filter((r) => matchesProduct(r.name)), histSort, histGet),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [enrichedHistRows, histSort, productQuery, productSearch.exact]
   );
   const sortedTx = useMemo(
-    () => sortRows(enrichedTxRows, txSort, txGet),
-    [enrichedTxRows, txSort]
+    () => sortRows(enrichedTxRows.filter((r) => matchesProduct(r.product_name)), txSort, txGet),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [enrichedTxRows, txSort, productQuery, productSearch.exact]
   );
+
+  // "Pivot all" only affects the products currently shown.
+  const allPivotOpen = sortedSummary.length > 0 && sortedSummary.every((p) => pivotOpen.has(p.id));
+  function togglePivotAll() {
+    const next = new Set(pivotOpen);
+    if (allPivotOpen) {
+      sortedSummary.forEach((p) => next.delete(p.id));
+    } else {
+      if (pivotOpen.size === 0) loadPivotTx(tab, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
+      sortedSummary.forEach((p) => next.add(p.id));
+    }
+    setPivotOpen(next);
+  }
 
   const histGroups = useMemo(
     () => (histGroup === "none" ? [] : groupRows(sortedHist, HIST_GROUP_KEY[histGroup])),
@@ -1243,6 +1301,7 @@ export default function RecordsPage() {
     histRows: sortedHist.map((r) => ({ ...r, warehouse: r._warehouse })),
     txRows: sortedTx.map((r) => ({ ...r, warehouse: r._warehouse })),
     hasSupplier: hasSupplierCol(tab),
+    product: productLabel,
   });
 
   // ── derived ───────────────────────────────────────────────────────────────
@@ -1352,7 +1411,7 @@ export default function RecordsPage() {
               sortedTx.map((r) => ({ ...r, warehouse: r._warehouse })),
               tab
             )}
-            disabled={histRows.length === 0 && txRows.length === 0}
+            disabled={sortedHist.length === 0 && sortedTx.length === 0}
             title="Download all records as CSV"
             className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md border border-gray-200 bg-white text-black text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           >
@@ -1371,11 +1430,11 @@ export default function RecordsPage() {
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2 mb-5 p-3 bg-white border border-gray-200 rounded-lg shadow-sm">
         <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
-          <button onClick={() => setTab("raw")}
+          <button onClick={() => switchTab("raw")}
             className={`px-4 py-1.5 text-sm font-medium transition-colors ${tab === "raw" ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
             Raw
           </button>
-          <button onClick={() => setTab("packaging")}
+          <button onClick={() => switchTab("packaging")}
             className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${tab === "packaging" ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
             Packaging
           </button>
@@ -1403,6 +1462,38 @@ export default function RecordsPage() {
             </button>
           )}
         </div>
+
+        <div className="w-px h-6 bg-gray-200 mx-0.5" />
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <label htmlFor="product-search" className="text-xs text-black font-semibold">Product</label>
+          <input
+            id="product-search"
+            type="text"
+            list="product-search-options"
+            value={productSearch.text}
+            onChange={(e) => changeProductSearch(e.target.value)}
+            placeholder={`Search ${CATEGORY_LABELS[tab].toLowerCase()} products…`}
+            autoComplete="off"
+            className="w-64 border border-gray-300 rounded-md px-2 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
+          />
+          <datalist id="product-search-options">
+            {productOptions.map(([key, name]) => (
+              <option key={key} value={name} />
+            ))}
+          </datalist>
+          {productSearch.text && (
+            <button onClick={() => changeProductSearch("")}
+              className="px-3 py-1.5 rounded-md bg-white border border-gray-200 text-black hover:bg-gray-50 text-sm transition-colors">
+              Clear
+            </button>
+          )}
+          {productQuery && !productSearch.exact && (
+            <span className="text-xs text-gray-500">
+              {matchCount} product{matchCount === 1 ? "" : "s"} match
+            </span>
+          )}
+        </div>
       </div>
 
       {/* ── Monthly per-product summary ── */}
@@ -1410,11 +1501,11 @@ export default function RecordsPage() {
         <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
           <SectionHeader
             title={`Monthly Summary — ${CATEGORY_LABELS[tab]}`}
-            count={monthlyRows.length}
+            count={sortedSummary.length}
             countLabel="product"
             open={summaryOpen}
             onToggle={() => setSummaryOpen((v) => !v)}
-            actions={monthlyRows.length > 0 ? (
+            actions={sortedSummary.length > 0 ? (
               <>
                 <IconButton
                   onClick={() => exportMonthlySummaryCSV(sortedSummary, tab)}
@@ -1423,7 +1514,7 @@ export default function RecordsPage() {
                   ⬇ CSV
                 </IconButton>
                 <IconButton
-                  onClick={() => openMonthlySummaryPrint({ tab, monthLabel: summaryMonthLabel, rows: sortedSummary })}
+                  onClick={() => openMonthlySummaryPrint({ tab, monthLabel: summaryMonthLabel, rows: sortedSummary, product: productLabel })}
                   title="Print monthly summary (dot matrix)"
                 >
                   🖨️ Print
@@ -1490,8 +1581,8 @@ export default function RecordsPage() {
 
               {summaryLoad ? (
                 <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
-              ) : monthlyRows.length === 0 ? (
-                <EmptyState message="No finalized days in this range yet for this category." />
+              ) : sortedSummary.length === 0 ? (
+                <EmptyState message={productQuery ? `No finalized days in this range for ${productSearch.exact ? productLabel : `products ${productLabel}`}.` : "No finalized days in this range yet for this category."} />
               ) : (
                 <>
                   <div className="overflow-x-auto mt-2">
@@ -1687,7 +1778,7 @@ export default function RecordsPage() {
               {histLoad ? (
                 <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
               ) : sortedHist.length === 0 ? (
-                <EmptyState message="No finalized history found. Finalize a day in Inventory to see records here." />
+                <EmptyState message={productQuery ? `No finalized history found for ${productSearch.exact ? productLabel : `products ${productLabel}`}.` : "No finalized history found. Finalize a day in Inventory to see records here."} />
               ) : (
                 <>
                   <div className="overflow-x-auto">
@@ -1787,7 +1878,7 @@ export default function RecordsPage() {
               {txLoad ? (
                 <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
               ) : sortedTx.length === 0 ? (
-                <EmptyState message="No transactions found for this period." />
+                <EmptyState message={productQuery ? `No transactions found for ${productSearch.exact ? productLabel : `products ${productLabel}`} in this period.` : "No transactions found for this period."} />
               ) : (
                 <>
                   <div className="overflow-x-auto">

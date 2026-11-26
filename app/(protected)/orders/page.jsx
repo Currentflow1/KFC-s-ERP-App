@@ -18,9 +18,11 @@ const BUSINESS_TZ = "Asia/Manila";
 // Single source of truth for which tables + supplier requirement each
 // product type uses. Packaging mirrors Raw Materials (supplier required
 // on incoming stock); Finished Products has no supplier.
-// Finished Products also uses a single "Agent" (plus Monitoring on
-// Incoming/Load and an optional Pahinante on Load) instead of the
-// Monitoring / Representative / Staff trio (see `isFinished` below).
+// Finished Products uses a single "Agent" (Load / Return / BO) or a
+// "Janitor" (Incoming), plus Monitoring on every tab and an optional
+// Pahinante on Load, instead of the Monitoring / Representative / Staff
+// trio (see `isFinished` below). Finished Products also has an "Area" on
+// every tab, picked from the locations set on agents in the Employees page.
 const TAB_CONFIG = {
   raw: {
     tx:   "raw_materials_transaction_log",
@@ -55,17 +57,21 @@ function isOnline() {
   return typeof navigator === "undefined" ? true : navigator.onLine;
 }
 
+// `bags` and `qty` (pieces) are separate inputs. For Finished Products with a
+// conversion value, the saved quantity is bags × pcs_per_bag + pieces.
 function emptyForm() {
   return {
     monitoring_employee: "",
     representative_employee: "",
     staff_employee: "",
     agent_employee: "",
+    janitor_employee: "",
     pahinante_employee: "",
-    unit: "pcs",
+    area: "",
     supplier_name: "",
     warehouse: "",
     product_name: "",
+    bags: "",
     qty: "",
   };
 }
@@ -90,6 +96,17 @@ function newId() {
     const r = (Math.random() * 16) | 0;
     return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
   });
+}
+
+// An agent can cover several areas. The Employees page stores them in the
+// single `location` column as a comma-separated list ("Quezon City, Pasig").
+// Keep this in sync with parseLocations() in the Employees page.
+function parseAreas(value) {
+  const out = [];
+  for (const l of String(value ?? "").split(/[,;]/).map((x) => x.trim()).filter(Boolean)) {
+    if (!out.some((o) => o.toLowerCase() === l.toLowerCase())) out.push(l);
+  }
+  return out;
 }
 
 // ── Offline outbox helpers ────────────────────────────────────────────────
@@ -308,8 +325,12 @@ export default function OrderTable({ lockedType = null }) {
   const [representativeOptions, setRepresentativeOptions] = useState([]);
   const [staffOptions, setStaffOptions]                   = useState([]);
   const [agentOptions, setAgentOptions]                   = useState([]);
+  const [janitorOptions, setJanitorOptions]               = useState([]);
   const [pahinanteOptions, setPahinanteOptions]           = useState([]);
   const [supplierOptions, setSupplierOptions]             = useState([]);
+
+  // { [agentName]: string[] } — the areas (Employees page "locations") each agent covers.
+  const [agentAreas, setAgentAreas] = useState({});
 
   // Products shaped as { name, warehouse, pcsPerBag } — only active (non-discontinued) products.
   // Each product can appear multiple times (once per warehouse).
@@ -336,12 +357,18 @@ export default function OrderTable({ lockedType = null }) {
   const qtyLabel     = `${stockLabel} Qty`;
   const showSupplier = tabCfg.hasSupplier && isIncoming;
 
-  // Monitoring: Raw/Packaging always; Finished only on Incoming + Load.
-  const showMonitoring = isFinished ? (isIncoming || isOutgoing) : true;
+  // Monitoring: shown on every tab for every product type
+  // (Finished Products: Incoming / Load / Return / BO).
+  const showMonitoring = true;
   // Representative + Staff: Raw/Packaging outgoing only (unchanged behaviour).
   const showRepStaff   = !isFinished && !isIncoming;
+  // Finished Products: Janitor on Incoming, Agent on Load / Return / BO.
+  const showJanitor    = isFinished && isIncoming;
+  const showAgent      = isFinished && !isIncoming;
   // Pahinante: Finished Load only. Change this line to widen it.
   const showPahinante  = isFinished && isOutgoing;
+  // Area: every Finished Products tab (Incoming / Load / Return / BO).
+  const showArea       = isFinished;
 
   const txTableName   = tabCfg.tx;
   const invTableName  = tabCfg.inv;
@@ -353,13 +380,30 @@ export default function OrderTable({ lockedType = null }) {
     productType === PRODUCT_TYPE.PACKAGING ? packagingProducts :
     finishedProducts;
 
-  // Bag conversion (Finished only). Quantity is always saved in pieces.
+  // Bag conversion (Finished only). Bags and loose pieces are entered in
+  // separate inputs, and the saved quantity is always in pieces:
+  //   total pieces = (bags × pcs_per_bag) + loose pieces
+  // e.g. 6 bags × 30 + 5 pcs = 185 pcs.
   const selectedProduct = activeProducts.find(
     (p) => p.name === formData.product_name && p.warehouse === formData.warehouse
   );
-  const pcsPerBag  = Number(selectedProduct?.pcsPerBag ?? 0);
-  const canUseBags = isFinished && pcsPerBag > 0;
-  const usingBags  = canUseBags && formData.unit === "bag";
+  const pcsPerBag     = Number(selectedProduct?.pcsPerBag ?? 0);
+  const canUseBags    = isFinished && pcsPerBag > 0;
+  const bagsEntered   = canUseBags ? Number(formData.bags || 0) : 0;
+  const piecesEntered = Number(formData.qty || 0);
+  const bagPieces     = bagsEntered * pcsPerBag;
+  const totalQty      = bagPieces + piecesEntered;
+  const usingBags     = canUseBags && bagsEntered > 0;
+
+  // "6 bags × 30 + 5 pcs" for a saved row (null when the row was entered in pieces only).
+  function bagBreakdown(row) {
+    const bags = Number(row.bag_qty ?? 0);
+    const per  = Number(row.pcs_per_bag ?? 0);
+    if (!bags || !per) return null;
+    const loose = Number(row[qtyCol] ?? 0) - bags * per;
+    if (loose < 0) return null;
+    return `${bags} ${bags === 1 ? "bag" : "bags"} × ${per}${loose > 0 ? ` + ${loose} pcs` : ""}`;
+  }
 
   // All unique warehouses for the active product type (from active products only)
   const warehouseOptions = useMemo(() => {
@@ -377,6 +421,35 @@ export default function OrderTable({ lockedType = null }) {
     if (!editData.warehouse) return [...new Set(activeProducts.map((p) => p.name))];
     return activeProducts.filter((p) => p.warehouse === editData.warehouse).map((p) => p.name);
   }, [activeProducts, editData.warehouse]);
+
+  // Every area across all agents (used when no agent is picked, e.g. Incoming).
+  const allAreas = useMemo(() => {
+    const out = [];
+    for (const list of Object.values(agentAreas)) {
+      for (const a of list) {
+        if (!out.some((o) => o.toLowerCase() === a.toLowerCase())) out.push(a);
+      }
+    }
+    return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }));
+  }, [agentAreas]);
+
+  // Area options for the add form: the picked agent's areas, else all areas.
+  const areaOptions = useMemo(() => {
+    if (showAgent && formData.agent_employee) return agentAreas[formData.agent_employee] ?? [];
+    return allAreas;
+  }, [showAgent, formData.agent_employee, agentAreas, allAreas]);
+
+  // Area options in edit mode. Keeps the row's current value selectable even if
+  // it is no longer one of the agent's areas (e.g. an older free-text entry).
+  const editAreaOptions = useMemo(() => {
+    const base = showAgent && editData.agent_employee
+      ? (agentAreas[editData.agent_employee] ?? [])
+      : allAreas;
+    const current = String(editData.area ?? "").trim();
+    return current && !base.some((o) => o.toLowerCase() === current.toLowerCase())
+      ? [current, ...base]
+      : base;
+  }, [showAgent, editData.agent_employee, editData.area, agentAreas, allAreas]);
 
   // ── Offline detection ─────────────────────────────────────────────────────
 
@@ -480,6 +553,7 @@ export default function OrderTable({ lockedType = null }) {
   // producing { name, warehouse } pairs. Discontinued products are excluded
   // at the database level using the !inner join + .eq() filter.
   // Finished products also carry pcs_per_bag for bag conversion.
+  // Agents also carry their location(s), which are the selectable Areas.
   // Results are cached so the form still works offline.
 
   async function fetchOptions() {
@@ -490,6 +564,8 @@ export default function OrderTable({ lockedType = null }) {
         setRepresentativeOptions(c.representative ?? []);
         setStaffOptions(c.staff ?? []);
         setAgentOptions(c.agent ?? []);
+        setAgentAreas(c.agentAreas ?? {});
+        setJanitorOptions(c.janitor ?? []);
         setPahinanteOptions(c.pahinante ?? []);
         setSupplierOptions(c.supplier ?? []);
         setRawProducts(c.raw ?? []);
@@ -499,11 +575,12 @@ export default function OrderTable({ lockedType = null }) {
       return;
     }
 
-    const [mon, rep, staff, agent, pah, sup, rawJunction, finJunction, pkgJunction] = await Promise.all([
+    const [mon, rep, staff, agent, janitor, pah, sup, rawJunction, finJunction, pkgJunction] = await Promise.all([
       supabase.from("monitoring_employee").select("name"),
       supabase.from("representative_employee").select("name"),
       supabase.from("staff_employee").select("name"),
-      supabase.from("agent_employee").select("name"),
+      supabase.from("agent_employee").select("name, location"),
+      supabase.from("janitor_employee").select("name"),
       supabase.from("pahinante_employee").select("name"),
       supabase.from("suppliers").select("contact_person"),
       // Join raw_materials_warehouses → raw_materials_static, excluding discontinued
@@ -527,8 +604,16 @@ export default function OrderTable({ lockedType = null }) {
     const representative = rep.data?.map((r) => r.name) ?? [];
     const staffNames     = staff.data?.map((r) => r.name) ?? [];
     const agentNames     = agent.data?.map((r) => r.name) ?? [];
+    const janitorNames   = janitor.data?.map((r) => r.name) ?? [];
     const pahinanteNames = pah.data?.map((r) => r.name) ?? [];
     const supplier       = (sup.data?.map((r) => r.contact_person) ?? []).filter((n) => n !== "N/A");
+
+    // { agentName: [areas] } from the agent's `location` column
+    const areasByAgent = {};
+    for (const r of agent.data ?? []) {
+      if (!r.name) continue;
+      areasByAgent[r.name] = parseAreas(r.location);
+    }
 
     // Flatten junction rows into { name, warehouse } pairs — only active products
     const raw = (rawJunction.data ?? [])
@@ -549,6 +634,8 @@ export default function OrderTable({ lockedType = null }) {
     setRepresentativeOptions(representative);
     setStaffOptions(staffNames);
     setAgentOptions(agentNames);
+    setAgentAreas(areasByAgent);
+    setJanitorOptions(janitorNames);
     setPahinanteOptions(pahinanteNames);
     setSupplierOptions(supplier);
     setRawProducts(raw);
@@ -556,8 +643,8 @@ export default function OrderTable({ lockedType = null }) {
     setPackagingProducts(packaging);
 
     setCache("orderTable:options", {
-      monitoring, representative, staff: staffNames, agent: agentNames, pahinante: pahinanteNames,
-      supplier, raw, finished, packaging,
+      monitoring, representative, staff: staffNames, agent: agentNames, agentAreas: areasByAgent,
+      janitor: janitorNames, pahinante: pahinanteNames, supplier, raw, finished, packaging,
     });
 
     // Cache inventory ids so orders can be tied to an inventory row while offline.
@@ -660,6 +747,32 @@ export default function OrderTable({ lockedType = null }) {
     });
   }
 
+  // Picking an agent narrows the Area list to that agent's areas: keep the
+  // current area if it is still valid, auto-fill when the agent has exactly
+  // one, otherwise clear it. Clearing the agent leaves the area untouched.
+  function nextAreaForAgent(agentName, currentArea) {
+    if (!agentName) return currentArea ?? "";
+    const areas = agentAreas[agentName] ?? [];
+    if (currentArea && areas.some((a) => a.toLowerCase() === String(currentArea).toLowerCase())) return currentArea;
+    return areas.length === 1 ? areas[0] : "";
+  }
+
+  function handleAgentChange(agentName) {
+    setFormData((prev) => ({
+      ...prev,
+      agent_employee: agentName,
+      area: nextAreaForAgent(agentName, prev.area),
+    }));
+  }
+
+  function handleEditAgentChange(agentName) {
+    setEditData((prev) => ({
+      ...prev,
+      agent_employee: agentName,
+      area: nextAreaForAgent(agentName, prev.area),
+    }));
+  }
+
   // Fails loudly if multiple inventory rows match the same product name +
   // warehouse (the schema has no unique constraint on that pair), instead of
   // silently attaching the order to the wrong physical row.
@@ -753,13 +866,15 @@ export default function OrderTable({ lockedType = null }) {
   async function handleAdd() {
     if (isFinalized) { setError("⚠️ Today is already finalized. Undo finalize to add orders."); return; }
     setError(null);
-    const entered = Number(formData.qty);
-    // Bags are converted to pieces; inventory is always stored in pieces.
-    const qty = usingBags ? Math.round(entered * pcsPerBag) : entered;
+
+    // Total in pieces: (bags × pcs per bag) + loose pieces.
+    // Inventory is always stored in pieces.
+    const qty = totalQty;
 
     if (!formData.warehouse) { setError("Select a warehouse."); return; }
     if (isFinished) {
-      if (!formData.agent_employee) { setError("Select an agent."); return; }
+      if (showJanitor && !formData.janitor_employee) { setError("Select a janitor."); return; }
+      if (showAgent && !formData.agent_employee)     { setError("Select an agent."); return; }
       if (showMonitoring && !formData.monitoring_employee) { setError("Select a monitoring employee."); return; }
     } else {
       if (!formData.monitoring_employee)                    { setError("Select a monitoring employee."); return; }
@@ -767,6 +882,10 @@ export default function OrderTable({ lockedType = null }) {
     }
     if (showSupplier && !formData.supplier_name) { setError("Select a supplier."); return; }
     if (!formData.product_name)                  { setError("Select a product."); return; }
+    if (
+      !Number.isInteger(bagsEntered) || bagsEntered < 0 ||
+      !Number.isInteger(piecesEntered) || piecesEntered < 0
+    ) { setError("Bags and pieces must be whole numbers."); return; }
     if (!qty || qty <= 0)                        { setError("Enter a valid quantity."); return; }
 
     setSaving(true);
@@ -781,17 +900,21 @@ export default function OrderTable({ lockedType = null }) {
 
       const payload = {
         inventory_id,
-        // Finished Products: agent (+ monitoring on Incoming/Load, pahinante on Load).
+        // Finished Products: janitor on Incoming, agent on Load/Return/BO
+        // (+ monitoring on every tab, pahinante on Load, area on all tabs).
         // Everything else: the usual monitoring / representative / staff trio.
         ...(isFinished
           ? {
               monitoring_employee:     showMonitoring ? formData.monitoring_employee : null,
               representative_employee: null,
               staff_employee:          null,
-              agent_employee:          formData.agent_employee,
+              agent_employee:          showAgent ? formData.agent_employee : null,
+              janitor_employee:        showJanitor ? formData.janitor_employee : null,
               pahinante_employee:      showPahinante ? (formData.pahinante_employee || null) : null,
+              area:                    showArea ? (formData.area.trim() || null) : null,
               // Audit trail for bag entry (inventory itself is stored in pieces).
-              bag_qty:                 usingBags ? entered : null,
+              // Loose pieces = quantity − bag_qty × pcs_per_bag.
+              bag_qty:                 usingBags ? bagsEntered : null,
               pcs_per_bag:             usingBags ? pcsPerBag : null,
             }
           : {
@@ -836,7 +959,9 @@ export default function OrderTable({ lockedType = null }) {
   }
 
   // ── EDIT ──────────────────────────────────────────────────────────────────
-  // Edited quantities are always in pieces (bag entry only applies when adding).
+  // Edited quantities are always in pieces (bags + pieces entry only applies when adding).
+  // If the quantity of a Finished Products order is changed, its bag breakdown
+  // (bag_qty / pcs_per_bag) is cleared so it can't go out of sync with the total.
 
   async function handleEditSave(id) {
     if (isFinalized) { setError("⚠️ Today is already finalized. Undo finalize to edit orders."); return; }
@@ -854,13 +979,19 @@ export default function OrderTable({ lockedType = null }) {
         if (!ok) { setSaving(false); return; }
       }
 
+      const originalRow = rows.find((r) => r.id === id);
+      const qtyChanged  = Number(editData[qtyCol] ?? 0) !== Number(originalRow?.[qtyCol] ?? 0);
+
       const updatePayload = {
         inventory_id: newInventoryId,
         ...(isFinished
           ? {
-              agent_employee:      editData.agent_employee ?? null,
+              agent_employee:      showAgent ? (editData.agent_employee ?? null) : null,
+              janitor_employee:    showJanitor ? (editData.janitor_employee ?? null) : null,
               monitoring_employee: showMonitoring ? (editData.monitoring_employee ?? null) : null,
               pahinante_employee:  showPahinante ? (editData.pahinante_employee ?? null) : null,
+              area:                showArea ? (String(editData.area ?? "").trim() || null) : null,
+              ...(qtyChanged ? { bag_qty: null, pcs_per_bag: null } : {}),
             }
           : {
               monitoring_employee:     editData.monitoring_employee,
@@ -1050,9 +1181,16 @@ export default function OrderTable({ lockedType = null }) {
           />
           {isFinished ? (
             <>
-              <SearchableSelect label="Agent" value={formData.agent_employee}
-                options={agentOptions} disabled={isFinalized}
-                onChange={(v) => setFormData((p) => ({ ...p, agent_employee: v }))} />
+              {showJanitor && (
+                <SearchableSelect label="Janitor" value={formData.janitor_employee}
+                  options={janitorOptions} disabled={isFinalized}
+                  onChange={(v) => setFormData((p) => ({ ...p, janitor_employee: v }))} />
+              )}
+              {showAgent && (
+                <SearchableSelect label="Agent" value={formData.agent_employee}
+                  options={agentOptions} disabled={isFinalized}
+                  onChange={handleAgentChange} />
+              )}
               {showMonitoring && (
                 <SearchableSelect label="Monitoring" value={formData.monitoring_employee}
                   options={monitoringOptions} disabled={isFinalized}
@@ -1062,6 +1200,15 @@ export default function OrderTable({ lockedType = null }) {
                 <SearchableSelect label="Pahinante" value={formData.pahinante_employee}
                   options={pahinanteOptions} disabled={isFinalized}
                   onChange={(v) => setFormData((p) => ({ ...p, pahinante_employee: v }))} />
+              )}
+              {showArea && (
+                <SearchableSelect
+                  label={showAgent && formData.agent_employee ? `Area (${formData.agent_employee})` : "Area"}
+                  value={formData.area}
+                  options={areaOptions}
+                  disabled={isFinalized || areaOptions.length === 0}
+                  placeholder={areaOptions.length === 0 ? "No areas set" : "Select area"}
+                  onChange={(v) => setFormData((p) => ({ ...p, area: v }))} />
               )}
             </>
           ) : (
@@ -1091,30 +1238,42 @@ export default function OrderTable({ lockedType = null }) {
             value={formData.product_name}
             options={productOptions}
             disabled={isFinalized}
-            onChange={(v) => setFormData((p) => ({ ...p, product_name: v, unit: "pcs" }))}
+            onChange={(v) => setFormData((p) => ({ ...p, product_name: v, bags: "" }))}
           />
-          <div className="flex flex-col gap-1">
+
+          {/* Quantity — separate Bags + Pieces inputs when the product has a conversion value */}
+          <div className={`flex flex-col gap-1 ${canUseBags ? "col-span-2" : ""}`}>
             <label className="text-xs font-medium uppercase tracking-wide text-black">
-              {qtyLabel}{usingBags ? " (bags)" : canUseBags ? " (pcs)" : ""}
+              {qtyLabel}{canUseBags ? " (bags + pieces)" : ""}
             </label>
-            <input type="number" min="0" placeholder="0" disabled={isFinalized}
-              className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
-              value={formData.qty}
-              onChange={(e) => setFormData((p) => ({
-                ...p,
-                qty: e.target.value,
-              }))} />
-            {canUseBags && (
-              <select value={formData.unit} disabled={isFinalized}
-                onChange={(e) => setFormData((p) => ({ ...p, unit: e.target.value }))}
-                className="rounded-md border border-gray-200 bg-white px-2 py-1.5 text-sm text-black">
-                <option value="pcs">Pieces</option>
-                <option value="bag">Bags ({pcsPerBag} pcs/bag)</option>
-              </select>
+            {canUseBags ? (
+              <div className="grid grid-cols-2 gap-2">
+                <div className="flex flex-col gap-0.5">
+                  <input type="number" min="0" step="1" placeholder="0" disabled={isFinalized}
+                    className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
+                    value={formData.bags}
+                    onChange={(e) => setFormData((p) => ({ ...p, bags: e.target.value }))} />
+                  <span className="text-xs text-gray-500">Bags ({pcsPerBag} pcs each)</span>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  <input type="number" min="0" step="1" placeholder="0" disabled={isFinalized}
+                    className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
+                    value={formData.qty}
+                    onChange={(e) => setFormData((p) => ({ ...p, qty: e.target.value }))} />
+                  <span className="text-xs text-gray-500">Pieces (butal)</span>
+                </div>
+              </div>
+            ) : (
+              <input type="number" min="0" step="1" placeholder="0" disabled={isFinalized}
+                className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-gray-400 disabled:cursor-not-allowed"
+                value={formData.qty}
+                onChange={(e) => setFormData((p) => ({ ...p, qty: e.target.value }))} />
             )}
-            {usingBags && Number(formData.qty) > 0 && (
-              <span className="text-xs text-gray-500">
-                = {Math.round(Number(formData.qty) * pcsPerBag).toLocaleString()} pcs
+            {canUseBags && totalQty > 0 && (
+              <span className="text-xs text-gray-600">
+                {bagsEntered} {bagsEntered === 1 ? "bag" : "bags"} × {pcsPerBag} = {bagPieces.toLocaleString()} pcs
+                {piecesEntered > 0 ? ` + ${piecesEntered.toLocaleString()} pcs` : ""}
+                {" "}= <span className="font-semibold">{totalQty.toLocaleString()} pcs total</span>
               </span>
             )}
           </div>
@@ -1164,11 +1323,13 @@ export default function OrderTable({ lockedType = null }) {
               <thead>
                 <tr className="bg-gray-50 border-b border-gray-200">
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Warehouse</th>
-                  {isFinished && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Agent</th>}
+                  {showJanitor && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Janitor</th>}
+                  {showAgent && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Agent</th>}
                   {showMonitoring && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Monitoring</th>}
                   {showRepStaff && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Representative</th>}
                   {showRepStaff && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Staff</th>}
                   {showPahinante && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Pahinante</th>}
+                  {showArea && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Area</th>}
                   {showSupplier && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Supplier</th>}
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Product</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">{qtyLabel}</th>
@@ -1179,13 +1340,21 @@ export default function OrderTable({ lockedType = null }) {
               <tbody className="divide-y divide-gray-100">
                 {filteredRows.map((row, i) => {
                   const isEditing = editingId === row.id;
+                  const breakdown = bagBreakdown(row);
                   return (
                     <tr key={row.id ?? `row-${i}`} className="hover:bg-gray-50 transition-colors">
                       <td className="px-4 py-3 text-black">{row.warehouse ?? "—"}</td>
-                      {isFinished && (
+                      {showJanitor && (
                         <td className="px-4 py-3 min-w-[160px]">
                           {isEditing
-                            ? <SearchableSelect value={editData.agent_employee ?? ""} options={agentOptions} onChange={(v) => handleEditChange("agent_employee", v)} />
+                            ? <SearchableSelect value={editData.janitor_employee ?? ""} options={janitorOptions} onChange={(v) => handleEditChange("janitor_employee", v)} />
+                            : <span className="text-black">{row.janitor_employee ?? "—"}</span>}
+                        </td>
+                      )}
+                      {showAgent && (
+                        <td className="px-4 py-3 min-w-[160px]">
+                          {isEditing
+                            ? <SearchableSelect value={editData.agent_employee ?? ""} options={agentOptions} onChange={handleEditAgentChange} />
                             : <span className="text-black">{row.agent_employee ?? "—"}</span>}
                         </td>
                       )}
@@ -1215,6 +1384,13 @@ export default function OrderTable({ lockedType = null }) {
                           {isEditing
                             ? <SearchableSelect value={editData.pahinante_employee ?? ""} options={pahinanteOptions} onChange={(v) => handleEditChange("pahinante_employee", v)} />
                             : <span className="text-black">{row.pahinante_employee ?? "—"}</span>}
+                        </td>
+                      )}
+                      {showArea && (
+                        <td className="px-4 py-3 min-w-[160px]">
+                          {isEditing
+                            ? <SearchableSelect value={editData.area ?? ""} options={editAreaOptions} placeholder="Select area" onChange={(v) => handleEditChange("area", v)} />
+                            : <span className="text-black">{row.area ?? "—"}</span>}
                         </td>
                       )}
                       {showSupplier && (
@@ -1250,8 +1426,8 @@ export default function OrderTable({ lockedType = null }) {
                         ) : (
                           <span className="text-black">
                             {row[qtyCol]}
-                            {row.bag_qty != null && (
-                              <span className="block text-xs text-gray-400">{row.bag_qty} bags × {row.pcs_per_bag}</span>
+                            {breakdown && (
+                              <span className="block text-xs text-gray-400">{breakdown}</span>
                             )}
                           </span>
                         )}

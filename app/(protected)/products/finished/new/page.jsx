@@ -107,6 +107,7 @@ export default function NewFinishedProduct() {
     category_name: "",
     discontinued: false,
     low_stock_value: 10,
+    pcs_per_bag: "",
   });
   const [warehouses, setWarehouses] = useState([]);
 
@@ -128,6 +129,15 @@ export default function NewFinishedProduct() {
   async function submit() {
     const supabase = createClient();
 
+    // pcs_per_bag is optional, but if set it must be a whole number >= 1
+    // (the DB has a CHECK constraint: pcs_per_bag > 0).
+    const pcs = form.pcs_per_bag;
+    const hasPcs = pcs !== "" && pcs !== null && pcs !== undefined;
+    if (hasPcs && (!Number.isInteger(pcs) || pcs < 1)) {
+      alert("Pieces per bag must be a whole number of 1 or more.");
+      return;
+    }
+
     const { data: inserted, error } = await supabase
       .from("finished_products_static")
       .insert([{
@@ -135,6 +145,7 @@ export default function NewFinishedProduct() {
         category_name: form.category_name,
         discontinued: form.discontinued,
         low_stock_value: form.low_stock_value,
+        pcs_per_bag: hasPcs ? pcs : null,
       }])
       .select("id")
       .single();
@@ -165,6 +176,20 @@ export default function NewFinishedProduct() {
           <div>
             <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1.5">Warehouses</label>
             <WarehouseInput warehouses={warehouses} onChange={setWarehouses} />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-1.5">Conversion (pcs per bag)</label>
+            <input
+              type="number"
+              name="pcs_per_bag"
+              min="1"
+              step="1"
+              value={form.pcs_per_bag}
+              onChange={handleChange}
+              placeholder="e.g. 30 (1 bag = 30 pcs)"
+              className="text-black w-full border rounded-lg p-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
           </div>
 
           <div>
