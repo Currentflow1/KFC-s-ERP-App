@@ -1,8 +1,69 @@
 "use client";
 
-import { useEffect, useState, useRef, useMemo, Fragment } from "react";
+import { useEffect, useState, useRef, useMemo, useCallback, useDeferredValue, memo, Fragment } from "react";
 import { createClient } from "@/lib/supabaseClient";
 import { getCache, setCache } from "@/lib/sync";
+
+// ─── tab configuration ────────────────────────────────────────────────────────
+// Single source of truth for what differs between Raw, Packaging and Finished.
+//
+// outCol / outLabel / outShort : the "stock going out" column. Raw + Packaging
+//                                use outgoing_bal; Finished uses load_bal.
+// hasReturn : Finished also has return_bal (puts stock back).
+// hasBO     : Finished also has bo_bal (bad order — tracked only).
+// hasSupplier / hasReceipt : Raw + Packaging only.
+// txExtra   : extra Transaction Log columns that only exist on some tables,
+//             as [label, column].
+
+const TAB_CONFIG = {
+  raw: {
+    label: "Raw",
+    hist: "raw_materials_inventory_history",
+    tx: "raw_materials_transaction_log",
+    inv: "raw_materials_inventory",
+    outCol: "outgoing_bal", outLabel: "Outgoing", outShort: "Out",
+    hasReturn: false, hasBO: false,
+    hasSupplier: true, hasReceipt: true,
+    txExtra: [],
+  },
+  packaging: {
+    label: "Packaging",
+    hist: "packaging_inventory_history",
+    tx: "packaging_transaction_log",
+    inv: "packaging_inventory",
+    outCol: "outgoing_bal", outLabel: "Outgoing", outShort: "Out",
+    hasReturn: false, hasBO: false,
+    hasSupplier: true, hasReceipt: true,
+    txExtra: [],
+  },
+  finished: {
+    label: "Finished",
+    hist: "finished_products_inventory_history",
+    tx: "finished_products_transaction_log",
+    inv: "finished_products_inventory",
+    outCol: "load_bal", outLabel: "Load", outShort: "Load",
+    hasReturn: true, hasBO: true,
+    hasSupplier: false, hasReceipt: false,
+    txExtra: [
+      ["Agent", "agent_employee"],
+      ["Pahinante", "pahinante_employee"],
+      ["Janitor", "janitor_employee"],
+      ["Area", "area"],
+      ["Bag Qty", "bag_qty"],
+      ["Pcs/Bag", "pcs_per_bag"],
+    ],
+  },
+};
+// Raw is the default landing tab.
+const TABS = ["raw", "packaging", "finished"];
+
+function cfg(tab) { return TAB_CONFIG[tab] ?? TAB_CONFIG.raw; }
+function historyTable(tab) { return cfg(tab).hist; }
+function txLogTable(tab) { return cfg(tab).tx; }
+// The *live inventory* table — this is what inventory_id on history/tx-log
+// rows actually points to. Each row here has exactly one `warehouse`, so it is
+// the fallback source for a history/tx row's warehouse.
+function invTable(tab) { return cfg(tab).inv; }
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -28,6 +89,11 @@ function rangeStart(daysAgo) {
   d.setDate(d.getDate() - daysAgo);
   return isoDate(d);
 }
+
+// Local-day boundaries as ISO timestamps (so "To 2026-11-30" means the end of
+// the user's local day, not the end of the UTC day).
+function localDayStartISO(dateStr) { return new Date(`${dateStr}T00:00:00`).toISOString(); }
+function localDayEndISO(dateStr) { return new Date(`${dateStr}T23:59:59.999`).toISOString(); }
 
 function fmt(n) { return Number(n ?? 0).toLocaleString(); }
 function raw(n) { return Number(n ?? 0); }
@@ -72,13 +138,21 @@ function fmtDateTimeCSV(val) {
 
 // ─── sorting / grouping ───────────────────────────────────────────────────────
 
+// One shared collator — far cheaper than calling localeCompare per comparison.
+const collator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
 function cmp(a, b) {
   if (typeof a === "number" && typeof b === "number") return a - b;
-  return String(a ?? "").localeCompare(String(b ?? ""), undefined, { sensitivity: "base", numeric: true });
+  return collator.compare(String(a ?? ""), String(b ?? ""));
 }
+// Decorate → sort → undecorate: the sort value is computed once per row,
+// not once per comparison.
 function sortRows(rows, sort, get) {
   const m = sort.dir === "asc" ? 1 : -1;
-  return [...rows].sort((a, b) => m * cmp(get(a, sort.key), get(b, sort.key)));
+  return rows
+    .map((r) => [get(r, sort.key), r])
+    .sort((a, b) => m * cmp(a[0], b[0]))
+    .map((x) => x[1]);
 }
 function nextSort(s, k) {
   return s.key === k ? { key: k, dir: s.dir === "asc" ? "desc" : "asc" } : { key: k, dir: "asc" };
@@ -97,27 +171,26 @@ function groupRows(rows, keyFn) {
 }
 function sumBy(rows, f) { return rows.reduce((a, r) => a + raw(f(r)), 0); }
 
-// ─── tab → table mapping (Raw / Packaging) ────────────────────────────────────
-// Finished Products no longer live on this page — they moved to Deliveries.
+// ─── transaction kind (for the type filter) ───────────────────────────────────
+// incoming | outgoing | count_correction | other
+// "outgoing" means the tab's out column (outgoing_bal, or load_bal on Finished).
+// "other" = anything that is neither a count correction nor a stock movement
+// with incoming / outgoing quantity (e.g. an empty or zero-quantity row).
 
-function historyTable(tab) {
-  return tab === "packaging" ? "packaging_inventory_history" : "raw_materials_inventory_history";
+function txKind(r, oc) {
+  if (r.transaction_type === "count_correction") return "count_correction";
+  if (raw(r.incoming_bal) > 0) return "incoming";
+  if (raw(r[oc]) > 0) return "outgoing";
+  return "other";
 }
-function txLogTable(tab) {
-  return tab === "packaging" ? "packaging_transaction_log" : "raw_materials_transaction_log";
-}
-// The *live inventory* table — this is what inventory_id on history/tx-log
-// rows actually points to (see the *_inventory_id_fkey constraints in the
-// schema). Each row here has exactly one `warehouse`, so this is the
-// correct source for resolving a history/tx row's warehouse when the row
-// itself doesn't carry its own `warehouse` value.
-function invTable(tab) {
-  return tab === "packaging" ? "packaging_inventory" : "raw_materials_inventory";
-}
-// Raw and Packaging both carry a supplier on incoming stock.
-function hasSupplierCol() {
-  return true;
-}
+
+const TX_KIND_FILTERS = [
+  ["all", "All"],
+  ["incoming", "Incoming"],
+  ["outgoing", "Outgoing"],
+  ["count_correction", "Count correction"],
+  ["other", "Other"],
+];
 
 // ─── status helper (mirrors TransactionLogsTable) ─────────────────────────────
 // Returns one of: "pending" | "finalized" | "deleted" | "undone_item" |
@@ -152,6 +225,167 @@ function statusLabel(status) {
   }
 }
 
+// ─── row enrichment ───────────────────────────────────────────────────────────
+// Derived per-row values are computed ONCE here instead of on every filter /
+// sort / render pass:
+//   _tab        which tab the row belongs to (drives which columns render)
+//   _warehouse  the row's own warehouse, else looked up from the live inventory
+//   _key        normalized product name
+//   _out        the tab's out column (outgoing_bal / load_bal) as a number
+//   _ret, _bo   return_bal / bo_bal as numbers (0 where the table has none)
+//   _status, _kind   (transaction rows only)
+
+function enrichHist(rows, tab, whMap) {
+  return rows.map((r) => ({
+    ...r,
+    _tab: tab,
+    _warehouse: r.warehouse || whMap[r.inventory_id] || "—",
+    _key: productKey(r.name),
+    _out: raw(r[cfg(tab).outCol]),
+    _ret: raw(r.return_bal),
+    _bo: raw(r.bo_bal),
+  }));
+}
+
+function enrichTx(rows, tab, whMap) {
+  const oc = cfg(tab).outCol;
+  return rows.map((r) => ({
+    ...r,
+    _tab: tab,
+    _warehouse: r.warehouse || whMap[r.inventory_id] || "—",
+    _key: productKey(r.product_name),
+    _out: raw(r[oc]),
+    _ret: raw(r.return_bal),
+    _bo: raw(r.bo_bal),
+    _status: getTxStatus(r),
+    _kind: txKind(r, oc),
+  }));
+}
+
+// ─── column definitions (per tab) ─────────────────────────────────────────────
+
+function histCols(tab) {
+  const c = cfg(tab);
+  return [
+    ["Date", "inventory_date"], ["Product", "name"], ["Beg", "beg_bal"], ["Incoming", "incoming_bal"],
+    [c.outLabel, "_out"],
+    ...(c.hasReturn ? [["Return", "_ret"]] : []),
+    ...(c.hasBO ? [["BO", "_bo"]] : []),
+    ["Current", "current_bal"], ["Actual", "actual_bal"], ["S/O", "loss"],
+    ["Warehouse", "_warehouse"], ["Recorded At", "created_at"],
+  ];
+}
+
+// Order here MUST match the cell order in TxRow and in pivotHeaders().
+function txCols(tab) {
+  const c = cfg(tab);
+  return [
+    ["Created At", "created_at"], ["Finalized At", "finalized_at"], ["Product", "product_name"],
+    ["Type", "transaction_type"], ["Source", "transaction_source"], ["Status", "status"],
+    ["In", "incoming_bal"], [c.outShort, "_out"],
+    ...(c.hasReturn ? [["Return", "_ret"]] : []),
+    ...(c.hasBO ? [["BO", "_bo"]] : []),
+    ["Actual", "actual_bal"], ["S/O", "loss"],
+    ["Monitoring", "monitoring_employee"], ["Representative", "representative_employee"], ["Staff", "staff_employee"],
+    ...c.txExtra.map(([label, key]) => [label, key]),
+    ...(c.hasSupplier ? [["Supplier", "supplier_name"]] : []),
+    ...(c.hasReceipt ? [["Receipt No.", "receipt_number"]] : []),
+    ["Warehouse", "_warehouse"],
+  ];
+}
+
+// Header labels of the per-product pivot table (no Product column).
+function pivotHeaders(tab) {
+  return txCols(tab).filter(([, k]) => k !== "product_name").map(([label]) => label);
+}
+
+function summaryCols(tab) {
+  const c = cfg(tab);
+  return [
+    ["Product", "name"], ["Beg Bal", "beg_bal"], ["Incoming", "incoming"], [c.outLabel, "outgoing"],
+    ...(c.hasReturn ? [["Return", "returned"]] : []),
+    ...(c.hasBO ? [["BO", "bo"]] : []),
+    ["Current Bal", "current_bal"], ["Actual Bal", "actual_bal"], ["S/O", "loss"],
+  ];
+}
+
+const NUMERIC_TX_KEYS = ["incoming_bal", "_out", "_ret", "_bo", "actual_bal", "loss", "bag_qty", "pcs_per_bag"];
+const NUMERIC_HIST_KEYS = ["beg_bal", "incoming_bal", "_out", "_ret", "_bo", "current_bal", "actual_bal", "loss"];
+
+function txGet(r, k) {
+  if (k === "status") return statusLabel(r._status);
+  if (NUMERIC_TX_KEYS.includes(k)) return raw(r[k]);
+  return r[k] ?? "";
+}
+function histGet(r, k) {
+  if (NUMERIC_HIST_KEYS.includes(k)) return raw(r[k]);
+  return r[k] ?? "";
+}
+
+// ─── pivot (group-by) configuration ───────────────────────────────────────────
+
+const HIST_GROUPS = [
+  ["product", "Product"],
+  ["warehouse", "Warehouse"],
+  ["date", "Date"],
+  ["month", "Month"],
+];
+const HIST_GROUP_KEY = {
+  product:   (r) => r.name,
+  warehouse: (r) => r._warehouse,
+  date:      (r) => r.inventory_date,
+  month:     (r) => (r.inventory_date ?? "").slice(0, 7),
+};
+
+// Third element = which tab feature the option needs (null = always available).
+const TX_GROUPS = [
+  ["product", "Product", null],
+  ["warehouse", "Warehouse", null],
+  ["type", "Type", null],
+  ["source", "Source", null],
+  ["status", "Status", null],
+  ["monitoring", "Monitoring", null],
+  ["representative", "Representative", null],
+  ["staff", "Staff", null],
+  ["agent", "Agent", "agent_employee"],
+  ["pahinante", "Pahinante", "pahinante_employee"],
+  ["janitor", "Janitor", "janitor_employee"],
+  ["area", "Area", "area"],
+  ["supplier", "Supplier", "supplier"],
+  ["receipt", "Receipt No.", "receipt"],
+  ["date", "Date", null],
+];
+const TX_GROUP_KEY = {
+  product:        (r) => r.product_name,
+  warehouse:      (r) => r._warehouse,
+  type:           (r) => (r.transaction_type === "count_correction" ? "Count correction" : "Stock movement"),
+  source:         (r) => (r.transaction_source === "manipulated" ? "Manual" : "Ordered"),
+  status:         (r) => statusLabel(r._status),
+  monitoring:     (r) => r.monitoring_employee,
+  representative: (r) => r.representative_employee,
+  staff:          (r) => r.staff_employee,
+  agent:          (r) => r.agent_employee,
+  pahinante:      (r) => r.pahinante_employee,
+  janitor:        (r) => r.janitor_employee,
+  area:           (r) => r.area,
+  supplier:       (r) => r.supplier_name,
+  receipt:        (r) => r.receipt_number,
+  date:           (r) => fmtDateTimeCSV(r.created_at).slice(0, 10),
+};
+function txGroupOptions(tab) {
+  const c = cfg(tab);
+  return TX_GROUPS.filter(([, , req]) => {
+    if (req === null) return true;
+    if (req === "supplier") return c.hasSupplier;
+    if (req === "receipt") return c.hasReceipt;
+    return c.txExtra.some(([, key]) => key === req);
+  }).map(([k, label]) => [k, label]);
+}
+
+const DEFAULT_SUM_SORT = { key: "name", dir: "asc" };
+const DEFAULT_HIST_SORT = { key: "inventory_date", dir: "desc" };
+const DEFAULT_TX_SORT = { key: "created_at", dir: "desc" };
+
 // ─── CSV export ───────────────────────────────────────────────────────────────
 
 function escapeCSV(v) {
@@ -173,15 +407,24 @@ function downloadCSV(filename, headers, rows) {
   URL.revokeObjectURL(url);
 }
 
+function txTypeLabel(r) { return r.transaction_type === "count_correction" ? "Count correction" : "Stock movement"; }
+function txSourceLabel(r) { return r.transaction_source === "manipulated" ? "Manual" : "Ordered"; }
+
 function exportHistoryCSV(rows, tab) {
+  const c = cfg(tab);
   const headers = [
     "Date", "Product",
-    "Beg", "Incoming", "Outgoing", "Current", "Actual", "S/O",
+    "Beg", "Incoming", c.outLabel,
+    ...(c.hasReturn ? ["Return"] : []),
+    ...(c.hasBO ? ["BO"] : []),
+    "Current", "Actual", "S/O",
     "Warehouse", "Recorded At",
   ];
   const data = rows.map((r) => [
     r.inventory_date, r.name,
-    raw(r.beg_bal), raw(r.incoming_bal), raw(r.outgoing_bal),
+    raw(r.beg_bal), raw(r.incoming_bal), r._out,
+    ...(c.hasReturn ? [r._ret] : []),
+    ...(c.hasBO ? [r._bo] : []),
     raw(r.current_bal), raw(r.actual_bal), raw(r.loss),
     r.warehouse ?? "",
     fmtDateTimeCSV(r.created_at),
@@ -190,54 +433,73 @@ function exportHistoryCSV(rows, tab) {
 }
 
 function exportMonthlySummaryCSV(rows, tab) {
-  const headers = ["Product", "Beg Bal", "Incoming", "Outgoing", "Current Bal", "Actual Bal", "S/O"];
+  const c = cfg(tab);
+  const headers = [
+    "Product", "Beg Bal", "Incoming", c.outLabel,
+    ...(c.hasReturn ? ["Return"] : []),
+    ...(c.hasBO ? ["BO"] : []),
+    "Current Bal", "Actual Bal", "S/O",
+  ];
   const data = rows.map((p) => [
     p.name,
     raw(p.beg_bal), raw(p.incoming), raw(p.outgoing),
+    ...(c.hasReturn ? [raw(p.returned)] : []),
+    ...(c.hasBO ? [raw(p.bo)] : []),
     raw(p.current_bal), raw(p.actual_bal), raw(p.loss),
   ]);
   downloadCSV(`monthly-summary-${tab}-${todayLocal()}.csv`, headers, data);
 }
 
-
 function exportTxCSV(rows, tab) {
+  const c = cfg(tab);
   const headers = [
     "Created At", "Finalized At",
     "Product", "Type", "Source", "Status",
-    "Incoming", "Outgoing", "Actual", "S/O",
+    "Incoming", c.outLabel,
+    ...(c.hasReturn ? ["Return"] : []),
+    ...(c.hasBO ? ["BO"] : []),
+    "Actual", "S/O",
     "Monitoring", "Representative", "Staff",
-    ...(hasSupplierCol(tab) ? ["Supplier"] : []),
+    ...c.txExtra.map(([label]) => label),
+    ...(c.hasSupplier ? ["Supplier"] : []),
+    ...(c.hasReceipt ? ["Receipt No."] : []),
     "Warehouse",
   ];
-  const data = rows.map((r) => {
-    const status = getTxStatus(r);
-    return [
-      fmtDateTimeCSV(r.created_at),
-      fmtDateTimeCSV(r.finalized_at),
-      r.product_name,
-      r.transaction_type === "count_correction" ? "Count correction" : "Stock movement",
-      r.transaction_source === "manipulated" ? "Manual" : "Ordered",
-      statusLabel(status),
-      raw(r.incoming_bal), raw(r.outgoing_bal),
-      r.actual_bal ?? "", raw(r.loss),
-      r.monitoring_employee ?? "", r.representative_employee ?? "", r.staff_employee ?? "",
-      ...(hasSupplierCol(tab) ? [r.supplier_name ?? ""] : []),
-      r.warehouse ?? "",
-    ];
-  });
+  const data = rows.map((r) => [
+    fmtDateTimeCSV(r.created_at),
+    fmtDateTimeCSV(r.finalized_at),
+    r.product_name,
+    txTypeLabel(r),
+    txSourceLabel(r),
+    statusLabel(getTxStatus(r)),
+    raw(r.incoming_bal), r._out,
+    ...(c.hasReturn ? [r._ret] : []),
+    ...(c.hasBO ? [r._bo] : []),
+    r.actual_bal ?? "", raw(r.loss),
+    r.monitoring_employee ?? "", r.representative_employee ?? "", r.staff_employee ?? "",
+    ...c.txExtra.map(([, key]) => r[key] ?? ""),
+    ...(c.hasSupplier ? [r.supplier_name ?? ""] : []),
+    ...(c.hasReceipt ? [r.receipt_number ?? ""] : []),
+    r.warehouse ?? "",
+  ]);
   downloadCSV(`transaction-log-${tab}-${todayLocal()}.csv`, headers, data);
 }
 
 function exportAllCSV(histRows, txRows, tab) {
-  const supplierCol = hasSupplierCol(tab);
+  const c = cfg(tab);
   const headers = [
     "Section",
     "Date / Created At", "Finalized At", "Product",
     "Beg", "Current", "Actual",
-    "Incoming", "Outgoing", "S/O",
+    "Incoming", c.outLabel,
+    ...(c.hasReturn ? ["Return"] : []),
+    ...(c.hasBO ? ["BO"] : []),
+    "S/O",
     "Type", "Source", "Status",
     "Monitoring", "Representative", "Staff",
-    ...(supplierCol ? ["Supplier"] : []),
+    ...c.txExtra.map(([label]) => label),
+    ...(c.hasSupplier ? ["Supplier"] : []),
+    ...(c.hasReceipt ? ["Receipt No."] : []),
     "Warehouse",
     "Recorded At",
   ];
@@ -246,34 +508,41 @@ function exportAllCSV(histRows, txRows, tab) {
     "Finalized History",
     r.inventory_date, "", r.name,
     raw(r.beg_bal), raw(r.current_bal), raw(r.actual_bal),
-    raw(r.incoming_bal), raw(r.outgoing_bal), raw(r.loss),
+    raw(r.incoming_bal), r._out,
+    ...(c.hasReturn ? [r._ret] : []),
+    ...(c.hasBO ? [r._bo] : []),
+    raw(r.loss),
     "", "", "",
     "", "", "",
-    ...(supplierCol ? [""] : []),
+    ...c.txExtra.map(() => ""),
+    ...(c.hasSupplier ? [""] : []),
+    ...(c.hasReceipt ? [""] : []),
     r.warehouse ?? "",
     fmtDateTimeCSV(r.created_at),
   ]);
 
   const sep = headers.map((_, i) => i === 0 ? "--- Transaction Log ---" : "");
 
-  const txData = txRows.map((r) => {
-    const status = getTxStatus(r);
-    return [
-      "Transaction Log",
-      fmtDateTimeCSV(r.created_at),
-      fmtDateTimeCSV(r.finalized_at),
-      r.product_name,
-      "", "", "",
-      raw(r.incoming_bal), raw(r.outgoing_bal), raw(r.loss),
-      r.transaction_type === "count_correction" ? "Count correction" : "Stock movement",
-      r.transaction_source === "manipulated" ? "Manual" : "Ordered",
-      statusLabel(status),
-      r.monitoring_employee ?? "", r.representative_employee ?? "", r.staff_employee ?? "",
-      ...(supplierCol ? [r.supplier_name ?? ""] : []),
-      r.warehouse ?? "",
-      "",
-    ];
-  });
+  const txData = txRows.map((r) => [
+    "Transaction Log",
+    fmtDateTimeCSV(r.created_at),
+    fmtDateTimeCSV(r.finalized_at),
+    r.product_name,
+    "", "", "",
+    raw(r.incoming_bal), r._out,
+    ...(c.hasReturn ? [r._ret] : []),
+    ...(c.hasBO ? [r._bo] : []),
+    raw(r.loss),
+    txTypeLabel(r),
+    txSourceLabel(r),
+    statusLabel(getTxStatus(r)),
+    r.monitoring_employee ?? "", r.representative_employee ?? "", r.staff_employee ?? "",
+    ...c.txExtra.map(([, key]) => r[key] ?? ""),
+    ...(c.hasSupplier ? [r.supplier_name ?? ""] : []),
+    ...(c.hasReceipt ? [r.receipt_number ?? ""] : []),
+    r.warehouse ?? "",
+    "",
+  ]);
 
   downloadCSV(`all-records-${tab}-${todayLocal()}.csv`, headers, [...histData, sep, ...txData]);
 }
@@ -285,8 +554,82 @@ function col(value, width, align = "left") {
   return align === "right" ? s.padStart(width) : s.padEnd(width);
 }
 
-function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSupplier, product }) {
-  const W = 132;
+function centered(text, W) {
+  return text.padStart(Math.floor((W + text.length) / 2));
+}
+
+// Shared HTML shell for every dot-matrix printout.
+function wrapPrintHTML(title, preContent) {
+  const escaped = preContent.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>${title}</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "Courier New", Courier, monospace;
+    font-size: 9pt;
+    line-height: 1.45;
+    background: #fff;
+    color: #000;
+    padding: 12mm 10mm;
+  }
+  body::before {
+    content: "";
+    display: block;
+    border-top: 2px dashed #bbb;
+    margin-bottom: 6mm;
+  }
+  pre { white-space: pre; overflow-x: visible; }
+  @media print {
+    body { padding: 6mm 8mm; }
+    body::before { border-top: 2px dashed #999; }
+    @page { size: landscape; margin: 6mm; }
+  }
+</style>
+</head>
+<body>
+<pre>${escaped}</pre>
+<script>window.onload = function(){ window.print(); }<\/script>
+</body>
+</html>`;
+}
+
+function openPrintWindow(html) {
+  const win = window.open("", "_blank", "width=1200,height=800");
+  if (!win) { alert("Pop-up blocked — please allow pop-ups for this page."); return; }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+}
+
+function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, product, kindLabel }) {
+  const c = cfg(tab);
+
+  const histHdr =
+    col("Date", 12) + col("Product", 28) +
+    col("Beg", 8, "right") + col("In", 8, "right") + col(c.outShort, 8, "right") +
+    (c.hasReturn ? col("Ret", 8, "right") : "") +
+    (c.hasBO ? col("BO", 8, "right") : "") +
+    col("Current", 10, "right") + col("Actual", 8, "right") + col("S/O", 8, "right") +
+    col("", 3) + col("Warehouse", 18) + col("Recorded At", 24);
+
+  const txHdr = [
+    col("Created At", 22), col("Finalized At", 22), col("Product", 22),
+    col("Type", 14), col("Source", 12), col("Status", 16),
+    col("In", 8, "right"), col(c.outShort, 8, "right"),
+    ...(c.hasReturn ? [col("Ret", 8, "right")] : []),
+    ...(c.hasBO ? [col("BO", 8, "right")] : []),
+    col("Monitoring", 18), col("Rep.", 16),
+    ...c.txExtra.map(([label]) => col(label, 14)),
+    ...(c.hasSupplier ? [col("Supplier", 18)] : []),
+    ...(c.hasReceipt ? [col("Receipt No.", 14)] : []),
+    col("Warehouse", 14),
+  ].join("");
+
+  const W = Math.max(132, histHdr.length, txHdr.length);
   const divider = "-".repeat(W);
   const title = `INVENTORY RECORDS — ${tab.toUpperCase()}`;
   const filter = dateFrom || dateTo
@@ -297,20 +640,16 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSuppli
     })}`;
 
   const lines = [];
-  lines.push(title.padStart(Math.floor((W + title.length) / 2)));
+  lines.push(centered(title, W));
   lines.push(filter);
   if (product) lines.push(`Product: ${product}`);
+  if (kindLabel) lines.push(`Transaction type: ${kindLabel}`);
   lines.push("");
 
   // history
   lines.push("FINALIZED HISTORY");
   lines.push(divider);
-  lines.push(
-    col("Date", 12) + col("Product", 28) +
-    col("Beg", 8, "right") + col("In", 8, "right") + col("Out", 8, "right") +
-    col("Current", 10, "right") + col("Actual", 8, "right") + col("S/O", 8, "right") +
-    col("", 3) + col("Warehouse", 18) + col("Recorded At", 24)
-  );
+  lines.push(histHdr);
   lines.push(divider);
   if (histRows.length === 0) {
     lines.push("  (no records)");
@@ -319,7 +658,9 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSuppli
       lines.push(
         col(r.inventory_date, 12) + col(r.name, 28) +
         col(raw(r.beg_bal), 8, "right") + col(raw(r.incoming_bal), 8, "right") +
-        col(raw(r.outgoing_bal), 8, "right") +
+        col(r._out, 8, "right") +
+        (c.hasReturn ? col(r._ret, 8, "right") : "") +
+        (c.hasBO ? col(r._bo, 8, "right") : "") +
         col(raw(r.current_bal), 10, "right") + col(raw(r.actual_bal), 8, "right") +
         col(raw(r.loss), 8, "right") +
         col("", 3) + col(r.warehouse ?? "", 18) +
@@ -334,33 +675,28 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSuppli
   // tx log
   lines.push("TRANSACTION LOG");
   lines.push(divider);
-  const txHdr = [
-    col("Created At", 22), col("Finalized At", 22), col("Product", 22),
-    col("Type", 14), col("Source", 12), col("Status", 16),
-    col("In", 8, "right"), col("Out", 8, "right"),
-    col("Monitoring", 18), col("Rep.", 16),
-    ...(hasSupplier ? [col("Supplier", 18)] : []),
-    col("Warehouse", 14),
-  ];
-  lines.push(txHdr.join(""));
+  lines.push(txHdr);
   lines.push(divider);
   if (txRows.length === 0) {
     lines.push("  (no transactions)");
   } else {
     txRows.forEach((r) => {
-      const status = getTxStatus(r);
       const rowCols = [
         col(fmtDateTimeCSV(r.created_at), 22),
         col(fmtDateTimeCSV(r.finalized_at), 22),
         col(r.product_name ?? "", 22),
         col(r.transaction_type === "count_correction" ? "Count corr." : "Stock move", 14),
-        col(r.transaction_source === "manipulated" ? "Manual" : "Ordered", 12),
-        col(statusLabel(status), 16),
+        col(txSourceLabel(r), 12),
+        col(statusLabel(getTxStatus(r)), 16),
         col(raw(r.incoming_bal), 8, "right"),
-        col(raw(r.outgoing_bal), 8, "right"),
+        col(r._out, 8, "right"),
+        ...(c.hasReturn ? [col(r._ret, 8, "right")] : []),
+        ...(c.hasBO ? [col(r._bo, 8, "right")] : []),
         col(r.monitoring_employee ?? "", 18),
         col(r.representative_employee ?? "", 16),
-        ...(hasSupplier ? [col(r.supplier_name ?? "", 18)] : []),
+        ...c.txExtra.map(([, key]) => col(r[key] ?? "", 14)),
+        ...(c.hasSupplier ? [col(r.supplier_name ?? "", 18)] : []),
+        ...(c.hasReceipt ? [col(r.receipt_number ?? "", 14)] : []),
         col(r.warehouse ?? "", 14),
       ];
       lines.push(rowCols.join(""));
@@ -369,61 +705,30 @@ function buildDotMatrixHTML({ tab, dateFrom, dateTo, histRows, txRows, hasSuppli
   lines.push(divider);
   lines.push(`  Total entries: ${txRows.length}`);
   lines.push("");
-  lines.push("*** END OF REPORT ***".padStart(Math.floor((W + 21) / 2)));
+  lines.push(centered("*** END OF REPORT ***", W));
 
-  const preContent = lines.join("\n");
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Records — ${tab} — ${todayLocal()}</title>
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    font-family: "Courier New", Courier, monospace;
-    font-size: 9pt;
-    line-height: 1.45;
-    background: #fff;
-    color: #000;
-    padding: 12mm 10mm;
-  }
-  body::before {
-    content: "";
-    display: block;
-    border-top: 2px dashed #bbb;
-    margin-bottom: 6mm;
-  }
-  pre { white-space: pre; overflow-x: visible; }
-  @media print {
-    body { padding: 6mm 8mm; }
-    body::before { border-top: 2px dashed #999; }
-    @page { size: landscape; margin: 6mm; }
-  }
-</style>
-</head>
-<body>
-<pre>${preContent.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>
-<script>window.onload = function(){ window.print(); }<\/script>
-</body>
-</html>`;
+  return wrapPrintHTML(`Records — ${tab} — ${todayLocal()}`, lines.join("\n"));
 }
 
 function buildMonthlySummaryHTML({ tab, monthLabel, rows, product }) {
-  const W = 110;
+  const c = cfg(tab);
+  const hdr =
+    col("Product", 30) +
+    col("Beg", 12, "right") + col("Incoming", 12, "right") + col(c.outLabel, 12, "right") +
+    (c.hasReturn ? col("Return", 12, "right") : "") +
+    (c.hasBO ? col("BO", 12, "right") : "") +
+    col("Current", 12, "right") + col("Actual", 12, "right") + col("S/O", 10, "right");
+
+  const W = Math.max(110, hdr.length);
   const divider = "-".repeat(W);
   const title = `MONTHLY SUMMARY — ${tab.toUpperCase()}`;
 
   const lines = [];
-  lines.push(title.padStart(Math.floor((W + title.length) / 2)));
+  lines.push(centered(title, W));
   lines.push(monthLabel || "");
   if (product) lines.push(`Product: ${product}`);
   lines.push("");
-  lines.push(
-    col("Product", 30) +
-    col("Beg", 12, "right") + col("Incoming", 12, "right") + col("Outgoing", 12, "right") +
-    col("Current", 12, "right") + col("Actual", 12, "right") + col("S/O", 10, "right")
-  );
+  lines.push(hdr);
   lines.push(divider);
   if (rows.length === 0) {
     lines.push("  (no records)");
@@ -432,6 +737,8 @@ function buildMonthlySummaryHTML({ tab, monthLabel, rows, product }) {
       lines.push(
         col(p.name, 30) +
         col(raw(p.beg_bal), 12, "right") + col(raw(p.incoming), 12, "right") + col(raw(p.outgoing), 12, "right") +
+        (c.hasReturn ? col(raw(p.returned), 12, "right") : "") +
+        (c.hasBO ? col(raw(p.bo), 12, "right") : "") +
         col(raw(p.current_bal), 12, "right") + col(raw(p.actual_bal), 12, "right") + col(raw(p.loss), 10, "right")
       );
     });
@@ -439,63 +746,13 @@ function buildMonthlySummaryHTML({ tab, monthLabel, rows, product }) {
   lines.push(divider);
   lines.push(`  Total products: ${rows.length}`);
   lines.push("");
-  lines.push("*** END OF REPORT ***".padStart(Math.floor((W + 21) / 2)));
+  lines.push(centered("*** END OF REPORT ***", W));
 
-  const preContent = lines.join("\n");
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Monthly Summary — ${tab} — ${todayLocal()}</title>
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    font-family: "Courier New", Courier, monospace;
-    font-size: 9pt;
-    line-height: 1.45;
-    background: #fff;
-    color: #000;
-    padding: 12mm 10mm;
-  }
-  body::before {
-    content: "";
-    display: block;
-    border-top: 2px dashed #bbb;
-    margin-bottom: 6mm;
-  }
-  pre { white-space: pre; overflow-x: visible; }
-  @media print {
-    body { padding: 6mm 8mm; }
-    body::before { border-top: 2px dashed #999; }
-    @page { size: landscape; margin: 6mm; }
-  }
-</style>
-</head>
-<body>
-<pre>${preContent.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</pre>
-<script>window.onload = function(){ window.print(); }<\/script>
-</body>
-</html>`;
+  return wrapPrintHTML(`Monthly Summary — ${tab} — ${todayLocal()}`, lines.join("\n"));
 }
 
-function openMonthlySummaryPrint(opts) {
-  const html = buildMonthlySummaryHTML(opts);
-  const win = window.open("", "_blank", "width=1200,height=800");
-  if (!win) { alert("Pop-up blocked — please allow pop-ups for this page."); return; }
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
-}
-
-function openDotMatrixPrint(opts) {
-  const html = buildDotMatrixHTML(opts);
-  const win = window.open("", "_blank", "width=1200,height=800");
-  if (!win) { alert("Pop-up blocked — please allow pop-ups for this page."); return; }
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
-}
+function openMonthlySummaryPrint(opts) { openPrintWindow(buildMonthlySummaryHTML(opts)); }
+function openDotMatrixPrint(opts) { openPrintWindow(buildDotMatrixHTML(opts)); }
 
 // ─── sub-components ───────────────────────────────────────────────────────────
 
@@ -589,9 +846,30 @@ function GroupBar({ options, value, onChange, groupCount, onExpandAll, onCollaps
   );
 }
 
+// Transaction-type filter pills (All / Incoming / Outgoing / Count correction / Other).
+function KindFilterBar({ value, onChange, counts }) {
+  return (
+    <div className="px-4 py-2.5 border-b border-gray-100 flex flex-wrap items-center gap-2">
+      <label className="text-xs text-black font-semibold">Type</label>
+      <div className="flex rounded-md border border-gray-200 overflow-hidden">
+        {TX_KIND_FILTERS.map(([k, label], i) => (
+          <button key={k} type="button" onClick={() => onChange(k)}
+            className={`px-3 py-1 text-sm font-medium transition-colors ${i > 0 ? "border-l border-gray-200" : ""} ${
+              value === k ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
+            {label}
+            <span className={`ml-1.5 text-xs ${value === k ? "text-blue-100" : "text-gray-400"}`}>
+              {(counts[k] ?? 0).toLocaleString()}
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // Status badge — mirrors the 6-state badge system in TransactionLogsTable
 function TxStatusBadge({ row }) {
-  const status = getTxStatus(row);
+  const status = row._status ?? getTxStatus(row);
   const ts = row.removed_at ? fmtDateTime(row.removed_at) : null;
 
   if (status === "finalized") {
@@ -653,76 +931,271 @@ function TxStatusBadge({ row }) {
   return <Badge color="gray">{status}</Badge>;
 }
 
-// ─── pivot / sort configuration ───────────────────────────────────────────────
+// ─── memoized row components ──────────────────────────────────────────────────
+// Row objects keep a stable identity between renders (they come from useMemo),
+// so unrelated state changes no longer re-render every row. Each row carries
+// its own `_tab`, so it renders the right columns for Raw / Packaging / Finished.
 
-const HIST_GROUPS = [
-  ["product", "Product"],
-  ["warehouse", "Warehouse"],
-  ["date", "Date"],
-  ["month", "Month"],
-];
-const HIST_GROUP_KEY = {
-  product:   (r) => r.name,
-  warehouse: (r) => r._warehouse,
-  date:      (r) => r.inventory_date,
-  month:     (r) => (r.inventory_date ?? "").slice(0, 7),
-};
-const HIST_COLS = [
-  ["Date", "inventory_date"], ["Product", "name"], ["Beg", "beg_bal"], ["Incoming", "incoming_bal"],
-  ["Outgoing", "outgoing_bal"], ["Current", "current_bal"], ["Actual", "actual_bal"], ["S/O", "loss"],
-  ["Warehouse", "_warehouse"], ["Recorded At", "created_at"],
-];
+const HistRow = memo(function HistRow({ row }) {
+  const c = cfg(row._tab);
+  return (
+    <tr className="hover:bg-gray-50 transition-colors">
+      <td className="px-4 py-2.5 text-black whitespace-nowrap">{row.inventory_date}</td>
+      <td className="px-4 py-2.5 font-medium text-black">{row.name}</td>
+      <td className="px-4 py-2.5 text-black">{fmt(row.beg_bal)}</td>
+      <td className="px-4 py-2.5 text-green-600 font-medium">{fmt(row.incoming_bal)}</td>
+      <td className="px-4 py-2.5 text-red-500 font-medium">{fmt(row._out)}</td>
+      {c.hasReturn && <td className="px-4 py-2.5 text-green-600 font-medium">{fmt(row._ret)}</td>}
+      {c.hasBO && <td className="px-4 py-2.5 text-amber-600 font-medium">{fmt(row._bo)}</td>}
+      <td className="px-4 py-2.5 text-black font-semibold">{fmt(row.current_bal)}</td>
+      <td className="px-4 py-2.5 text-black">{fmt(row.actual_bal)}</td>
+      <td className="px-4 py-2.5">{renderLoss(row.loss)}</td>
+      <td className="px-4 py-2.5 text-black whitespace-nowrap">{row._warehouse}</td>
+      <td className="px-4 py-2.5 text-black whitespace-nowrap text-xs">{fmtDateTime(row.created_at)}</td>
+    </tr>
+  );
+});
 
-const TX_GROUPS = [
-  ["product", "Product"],
-  ["warehouse", "Warehouse"],
-  ["type", "Type"],
-  ["source", "Source"],
-  ["status", "Status"],
-  ["monitoring", "Monitoring"],
-  ["representative", "Representative"],
-  ["staff", "Staff"],
-  ["supplier", "Supplier"],
-  ["date", "Date"],
-];
-const TX_GROUP_KEY = {
-  product:        (r) => r.product_name,
-  warehouse:      (r) => r._warehouse,
-  type:           (r) => (r.transaction_type === "count_correction" ? "Count correction" : "Stock movement"),
-  source:         (r) => (r.transaction_source === "manipulated" ? "Manual" : "Ordered"),
-  status:         (r) => statusLabel(getTxStatus(r)),
-  monitoring:     (r) => r.monitoring_employee,
-  representative: (r) => r.representative_employee,
-  staff:          (r) => r.staff_employee,
-  supplier:       (r) => r.supplier_name,
-  date:           (r) => fmtDateTimeCSV(r.created_at).slice(0, 10),
-};
-const TX_COLS = [
-  ["Created At", "created_at"], ["Finalized At", "finalized_at"], ["Product", "product_name"],
-  ["Type", "transaction_type"], ["Source", "transaction_source"], ["Status", "status"],
-  ["In", "incoming_bal"], ["Out", "outgoing_bal"], ["Actual", "actual_bal"], ["S/O", "loss"],
-  ["Monitoring", "monitoring_employee"], ["Representative", "representative_employee"], ["Staff", "staff_employee"],
-  ["Supplier", "supplier_name"], ["Warehouse", "_warehouse"],
-];
-function txGet(r, k) {
-  if (k === "status") return statusLabel(getTxStatus(r));
-  if (["incoming_bal", "outgoing_bal", "actual_bal", "loss"].includes(k)) return raw(r[k]);
-  return r[k] ?? "";
+// One component for both the main Transaction Log (full) and the per-product
+// pivot inside Monthly Summary (compact: tighter padding, no Product column).
+const TxRow = memo(function TxRow({ row, compact = false }) {
+  const c = cfg(row._tab);
+  const status = row._status ?? getTxStatus(row);
+  const removed = isRemovedStatus(status);
+  const isManip = row.transaction_source === "manipulated";
+  const isCorr = row.transaction_type === "count_correction";
+  const dimClass = removed ? "opacity-50 line-through" : "";
+  const pad = compact ? "px-3 py-2" : "px-4 py-2.5";
+  const dash = <span className="text-gray-300">—</span>;
+
+  const rowBg = compact ? "" :
+    status === "deleted" ? "bg-red-50/40 border-l-4 border-red-300" :
+      status === "undone_item" ? "bg-gray-50/70 border-l-4 border-slate-300" :
+        status === "undone_session" ? "bg-gray-50/70 border-l-4 border-slate-300" :
+          status === "undone" ? "bg-gray-50/70 border-l-4 border-slate-300" :
+            status === "reverted" ? "bg-orange-50/40 border-l-4 border-orange-300" :
+              isCorr ? "bg-purple-50/30" : "";
+
+  return (
+    <tr className={`hover:bg-gray-50 transition-colors ${rowBg}`}>
+      <td className={`${pad} text-black whitespace-nowrap text-xs ${dimClass}`}>{fmtDateTime(row.created_at)}</td>
+      <td className={`${pad} text-black whitespace-nowrap text-xs ${dimClass}`}>{fmtDateTime(row.finalized_at)}</td>
+      {!compact && (
+        <td className={`${pad} font-medium text-black ${dimClass}`}>{row.product_name}</td>
+      )}
+      <td className={pad}>
+        <span className={dimClass}>
+          {isCorr ? <Badge color="purple">🔢 Count correction</Badge> : <Badge color="blue">Stock movement</Badge>}
+        </span>
+      </td>
+      <td className={pad}>
+        <span className={dimClass}>
+          {isManip ? <Badge color="amber">⚙ Manual</Badge> : <Badge color="gray">📋 Ordered</Badge>}
+        </span>
+      </td>
+      <td className={pad}><TxStatusBadge row={row} /></td>
+      <td className={`${pad} text-green-600 font-medium ${dimClass}`}>
+        {Number(row.incoming_bal) > 0 ? fmt(row.incoming_bal) : dash}
+      </td>
+      <td className={`${pad} text-red-500 font-medium ${dimClass}`}>
+        {row._out > 0 ? fmt(row._out) : dash}
+      </td>
+      {c.hasReturn && (
+        <td className={`${pad} text-green-600 font-medium ${dimClass}`}>
+          {row._ret > 0 ? fmt(row._ret) : dash}
+        </td>
+      )}
+      {c.hasBO && (
+        <td className={`${pad} text-amber-600 font-medium ${dimClass}`}>
+          {row._bo > 0 ? fmt(row._bo) : dash}
+        </td>
+      )}
+      <td className={`${pad} text-black ${dimClass}`}>
+        {row.actual_bal != null ? fmt(row.actual_bal) : dash}
+      </td>
+      <td className={pad}>{renderLoss(row.loss, dimClass)}</td>
+      <td className={`${pad} text-black ${dimClass}`}>{row.monitoring_employee ?? "—"}</td>
+      <td className={`${pad} text-black ${dimClass}`}>{row.representative_employee ?? "—"}</td>
+      <td className={`${pad} text-black ${dimClass}`}>{row.staff_employee ?? "—"}</td>
+      {c.txExtra.map(([, key]) => (
+        <td key={key} className={`${pad} text-black whitespace-nowrap ${dimClass}`}>{row[key] ?? "—"}</td>
+      ))}
+      {c.hasSupplier && (
+        <td className={`${pad} text-black ${dimClass}`}>{row.supplier_name ?? "—"}</td>
+      )}
+      {c.hasReceipt && (
+        <td className={`${pad} text-black whitespace-nowrap ${dimClass}`}>
+          {row.receipt_number
+            ? <span className="font-mono text-xs bg-gray-100 px-2 py-0.5 rounded">{row.receipt_number}</span>
+            : dash}
+        </td>
+      )}
+      <td className={`${pad} text-black whitespace-nowrap ${dimClass}`}>{row._warehouse}</td>
+    </tr>
+  );
+});
+
+// ─── data-fetch helpers (no component state needed) ───────────────────────────
+
+const PAGE_SIZE = 500;
+const PARALLEL_PAGES = 4;
+const FOCUS_REFRESH_MIN_MS = 15000;
+
+// Fetches ALL rows matching a query.
+//  • The first page is requested with an exact row count; when more pages are
+//    needed they are fetched in parallel batches instead of one by one.
+//  • buildQuery(opts) must call .select(cols, opts) and add its own filters /
+//    ordering. Ordering MUST end with a unique column (id) so that range()
+//    paging can't duplicate or skip rows.
+//  • OFFLINE: every complete result is saved under `cacheKey`. When the browser
+//    is offline (or a request fails with a network error) the saved copy is
+//    returned instead. Partial results from a failed load are never saved.
+async function fetchAllRows(buildQuery, cacheKey) {
+  const fromCache = async () => (cacheKey && (await getCache(cacheKey))) || [];
+  if (!isOnline()) return fromCache();
+
+  const pageQuery = (i, withCount) =>
+    buildQuery(withCount ? { count: "exact" } : undefined)
+      .range(i * PAGE_SIZE, (i + 1) * PAGE_SIZE - 1);
+
+  const first = await pageQuery(0, true);
+  if (first.error) {
+    if (isNetworkError(first.error.message)) return fromCache();
+    console.error("[fetchAllRows] error:", first.error.message);
+    return [];
+  }
+
+  let all = first.data || [];
+
+  if (all.length === PAGE_SIZE) {
+    const total = first.count;
+
+    if (typeof total === "number") {
+      const lastPage = Math.ceil(total / PAGE_SIZE) - 1;
+      for (let start = 1; start <= lastPage; start += PARALLEL_PAGES) {
+        const idx = [];
+        for (let i = start; i < start + PARALLEL_PAGES && i <= lastPage; i++) idx.push(i);
+        const results = await Promise.all(idx.map((i) => pageQuery(i, false)));
+        for (const res of results) {
+          if (res.error) {
+            if (isNetworkError(res.error.message)) return fromCache();
+            console.error("[fetchAllRows] error:", res.error.message);
+            return all; // partial — not cached
+          }
+          all = all.concat(res.data || []);
+        }
+      }
+    } else {
+      // No count available — fall back to sequential paging.
+      let i = 1;
+      while (true) {
+        const res = await pageQuery(i, false);
+        if (res.error) {
+          if (isNetworkError(res.error.message)) return fromCache();
+          console.error("[fetchAllRows] error:", res.error.message);
+          return all;
+        }
+        const page = res.data || [];
+        all = all.concat(page);
+        if (page.length < PAGE_SIZE) break;
+        i += 1;
+      }
+    }
+  }
+
+  if (cacheKey) setCache(cacheKey, all);
+  return all;
 }
-function histGet(r, k) {
-  if (["beg_bal", "incoming_bal", "outgoing_bal", "current_bal", "actual_bal", "loss"].includes(k)) return raw(r[k]);
-  return r[k] ?? "";
+
+// Given "YYYY-MM" and a week number (0 = whole month, 1-5 = that week),
+// returns { rangeFrom, rangeTo, label } as YYYY-MM-DD strings clipped to
+// the actual number of days in that month. Week boundaries are simple
+// fixed 7-day chunks: days 1-7, 8-14, 15-21, 22-28, 29-end.
+function getMonthWeekRange(monthValue, week) {
+  const [yearStr, monStr] = (monthValue || "").split("-");
+  const year = Number(yearStr);
+  const month = Number(monStr); // 1-12
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const pad = (n) => String(n).padStart(2, "0");
+  const dateStr = (day) => `${year}-${pad(month)}-${pad(day)}`;
+
+  if (!week || week === 0) {
+    return {
+      rangeFrom: dateStr(1),
+      rangeTo: dateStr(daysInMonth),
+      label: new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long", year: "numeric" }),
+    };
+  }
+
+  const startDay = (week - 1) * 7 + 1;
+  const endDay = Math.min(startDay + 6, daysInMonth);
+  return {
+    rangeFrom: dateStr(Math.min(startDay, daysInMonth)),
+    rangeTo: dateStr(endDay),
+    label: `Week ${week} of ${new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long", year: "numeric" })} (${dateStr(startDay)} to ${dateStr(endDay)})`,
+  };
+}
+
+// Range used by the Monthly Summary and its pivot. A custom From / To
+// (either one may be blank) wins over Month / Week.
+function getSummaryRange(monthValue, week, customFrom, customTo) {
+  if (customFrom || customTo) {
+    const rangeFrom = customFrom || "1970-01-01";
+    const rangeTo = customTo || todayLocal();
+    return {
+      rangeFrom,
+      rangeTo,
+      label: `Period: ${customFrom || "start"} to ${customTo || todayLocal()}`,
+    };
+  }
+  return getMonthWeekRange(monthValue, week);
+}
+
+// A product can exist in multiple warehouses, so the history table can have
+// MULTIPLE rows for the same product on the same date. Summing those into a
+// single per-(product, date) total avoids picking one warehouse's row.
+// `oc` is the tab's out column (outgoing_bal / load_bal).
+function aggregateByProductDate(rows, oc) {
+  const byKey = new Map(); // key = normalizedName|date
+  rows.forEach((r) => {
+    const normalizedName = productKey(r.name);
+    const dateKey = `${normalizedName}|${r.inventory_date}`;
+    if (!byKey.has(dateKey)) {
+      byKey.set(dateKey, {
+        name: r.name,
+        normalizedName,
+        inventory_date: r.inventory_date,
+        beg_bal: 0,
+        incoming_bal: 0,
+        out_bal: 0,
+        return_bal: 0,
+        bo_bal: 0,
+        current_bal: 0,
+        actual_bal: 0,
+      });
+    }
+    const acc = byKey.get(dateKey);
+    acc.beg_bal += Number(r.beg_bal ?? 0);
+    acc.incoming_bal += Number(r.incoming_bal ?? 0);
+    acc.out_bal += Number(r[oc] ?? 0);
+    acc.return_bal += Number(r.return_bal ?? 0);
+    acc.bo_bal += Number(r.bo_bal ?? 0);
+    acc.current_bal += Number(r.current_bal ?? 0);
+    acc.actual_bal += Number(r.actual_bal ?? 0);
+  });
+  return Array.from(byKey.values()).sort((a, b) =>
+    a.inventory_date < b.inventory_date ? -1 : a.inventory_date > b.inventory_date ? 1 : 0
+  );
 }
 
 // ─── main page ────────────────────────────────────────────────────────────────
-
-const CATEGORY_LABELS = { raw: "Raw", packaging: "Packaging" };
 
 export default function RecordsPage() {
   const supabase = useMemo(() => createClient(), []);
 
   // Raw is the default landing tab.
   const [tab, setTab] = useState("raw");
+  const C = cfg(tab);
 
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
@@ -731,14 +1204,27 @@ export default function RecordsPage() {
   // exact = the text is a full product name, so only that product matches
   // (e.g. "Sugar" won't also show "Brown Sugar").
   const [productSearch, setProductSearch] = useState({ text: "", exact: false });
-  const productQuery = productKey(productSearch.text);
+  // The input stays instant; the heavy filtering uses a deferred copy so
+  // typing never blocks on re-filtering thousands of rows.
+  const deferredSearch = useDeferredValue(productSearch);
+  const productQuery = productKey(deferredSearch.text);
+  const productExact = deferredSearch.exact;
+
+  // Transaction-type filter for the Transaction Log (and the Monthly Summary
+  // pivot): all | incoming | outgoing | count_correction | other
+  const [txKindFilter, setTxKindFilter] = useState("all");
 
   // Offline: data comes from the last saved copy instead of the server.
   const [offline, setOffline] = useState(false);
   const wasOffline = useRef(false);
 
+  // Each dataset remembers which tab it was loaded for (…Tab). While that
+  // differs from the selected tab the old rows are hidden, so a Raw table is
+  // never drawn with Finished columns (or vice versa) during a tab switch.
+
   // Monthly per-product summary table for the currently selected tab.
   const [monthlyRows, setMonthlyRows] = useState([]);
+  const [summaryTab, setSummaryTab] = useState("raw");
   const [summaryLoad, setSummaryLoad] = useState(true);
   const [summaryMonthLabel, setSummaryMonthLabel] = useState("");
   const [summaryOpen, setSummaryOpen] = useState(true);
@@ -756,10 +1242,12 @@ export default function RecordsPage() {
   const hasCustomSummaryRange = !!(appliedSummaryFrom || appliedSummaryTo);
 
   const [histRows, setHistRows] = useState([]);
+  const [histTab, setHistTab] = useState("raw");
   const [histLoad, setHistLoad] = useState(false);
   const [histOpen, setHistOpen] = useState(true);
 
   const [txRows, setTxRows] = useState([]);
+  const [txTab, setTxTab] = useState("raw");
   const [txLoad, setTxLoad] = useState(false);
   const [txOpen, setTxOpen] = useState(true);
 
@@ -773,9 +1261,9 @@ export default function RecordsPage() {
   const PAGE = 20;
 
   // ── Sorting (one state per table) ──
-  const [sumSort, setSumSort]   = useState({ key: "name", dir: "asc" });
-  const [histSort, setHistSort] = useState({ key: "inventory_date", dir: "desc" });
-  const [txSort, setTxSort]     = useState({ key: "created_at", dir: "desc" });
+  const [sumSort, setSumSort]   = useState(DEFAULT_SUM_SORT);
+  const [histSort, setHistSort] = useState(DEFAULT_HIST_SORT);
+  const [txSort, setTxSort]     = useState(DEFAULT_TX_SORT);
 
   // ── Pivoting (group-by) for History and Transaction Log ──
   const [histGroup, setHistGroup] = useState("none");
@@ -786,6 +1274,7 @@ export default function RecordsPage() {
   // ── Pivot (per-product transaction history inside Monthly Summary) ──
   const [pivotOpen, setPivotOpen] = useState(() => new Set());
   const [pivotRows, setPivotRows] = useState([]);
+  const [pivotTab, setPivotTab] = useState("raw");
   const [pivotLoad, setPivotLoad] = useState(false);
   const pivotRequestId = useRef(0);
   const prevTabRef = useRef("raw");
@@ -793,8 +1282,21 @@ export default function RecordsPage() {
   const tabRef = useRef("raw");
   tabRef.current = tab;
 
-  // Guards against out-of-order responses (see loadMonthlyProductSummary).
+  // Guards against out-of-order responses — one counter per loader.
   const summaryRequestId = useRef(0);
+  const histRequestId = useRef(0);
+  const txRequestId = useRef(0);
+  const whRequestId = useRef(0);
+
+  // Always-current copy of the filters, so refresh handlers registered once
+  // never read stale values.
+  const latest = useRef({});
+  latest.current = {
+    tab, dateFrom, dateTo,
+    summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo,
+    pivotCount: pivotOpen.size,
+  };
+  const lastRefresh = useRef(Date.now());
 
   // ── offline detection ─────────────────────────────────────────────────────
 
@@ -815,21 +1317,52 @@ export default function RecordsPage() {
     if (offline) { wasOffline.current = true; return; }
     if (!wasOffline.current) return;
     wasOffline.current = false;
-    loadWarehouseMap(tabRef.current);
-    loadMonthlyProductSummary(tabRef.current, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
-    loadHistory(tabRef.current, dateFrom, dateTo);
-    loadTxLog(tabRef.current, dateFrom, dateTo);
-    if (pivotOpen.size > 0) loadPivotTx(tabRef.current, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
+    refreshAll(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [offline]);
+
+  // Reloads every section using the latest filters. Throttled unless forced,
+  // because `focus` and `visibilitychange` both fire when returning to the tab.
+  function refreshAll(force = false) {
+    const now = Date.now();
+    if (!force && now - lastRefresh.current < FOCUS_REFRESH_MIN_MS) return;
+    lastRefresh.current = now;
+
+    const f = latest.current;
+    loadWarehouseMap(f.tab);
+    loadMonthlyProductSummary(f.tab, f.summaryMonthValue, f.summaryWeek, f.appliedSummaryFrom, f.appliedSummaryTo);
+    loadHistory(f.tab, f.dateFrom, f.dateTo);
+    loadTxLog(f.tab, f.dateFrom, f.dateTo);
+    if (f.pivotCount > 0) loadPivotTx(f.tab, f.summaryMonthValue, f.summaryWeek, f.appliedSummaryFrom, f.appliedSummaryTo);
+  }
+
+  // Refetch when this browser tab regains focus (a finalize may have happened
+  // on the Inventory page in the meantime). Registered once.
+  useEffect(() => {
+    function handleFocus() { refreshAll(false); }
+    function handleVisibility() {
+      if (document.visibilityState === "visible") refreshAll(false);
+    }
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ── warehouse map ─────────────────────────────────────────────────────────
 
   async function loadWarehouseMap(whichTab) {
+    const requestId = ++whRequestId.current;
     const cacheKey = `records:whmap:${whichTab}`;
+    const apply = (map) => {
+      if (requestId === whRequestId.current) setInventoryWarehouseMap(map);
+    };
 
     if (!isOnline()) {
-      setInventoryWarehouseMap((await getCache(cacheKey)) ?? {});
+      apply((await getCache(cacheKey)) ?? {});
       return;
     }
 
@@ -838,10 +1371,10 @@ export default function RecordsPage() {
       .select("id, warehouse");
     if (error) {
       if (isNetworkError(error.message)) {
-        setInventoryWarehouseMap((await getCache(cacheKey)) ?? {});
+        apply((await getCache(cacheKey)) ?? {});
       } else {
         console.error("[loadWarehouseMap] error:", error.message);
-        setInventoryWarehouseMap({});
+        apply({});
       }
       return;
     }
@@ -849,119 +1382,73 @@ export default function RecordsPage() {
     (data || []).forEach((row) => {
       if (row.warehouse) map[row.id] = row.warehouse;
     });
-    setInventoryWarehouseMap(map);
+    apply(map);
     setCache(cacheKey, map);
   }
 
   // ── data loaders ──────────────────────────────────────────────────────────
 
-  // Given "YYYY-MM" and a week number (0 = whole month, 1-5 = that week),
-  // returns { rangeFrom, rangeTo, label } as YYYY-MM-DD strings clipped to
-  // the actual number of days in that month. Week boundaries are simple
-  // fixed 7-day chunks: days 1-7, 8-14, 15-21, 22-28, 29-end.
-  function getMonthWeekRange(monthValue, week) {
-    const [yearStr, monStr] = (monthValue || "").split("-");
-    const year = Number(yearStr);
-    const month = Number(monStr); // 1-12
-    const daysInMonth = new Date(year, month, 0).getDate();
-    const pad = (n) => String(n).padStart(2, "0");
-    const dateStr = (day) => `${year}-${pad(month)}-${pad(day)}`;
-
-    if (!week || week === 0) {
-      return {
-        rangeFrom: dateStr(1),
-        rangeTo: dateStr(daysInMonth),
-        label: new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long", year: "numeric" }),
-      };
-    }
-
-    const startDay = (week - 1) * 7 + 1;
-    const endDay = Math.min(startDay + 6, daysInMonth);
-    return {
-      rangeFrom: dateStr(Math.min(startDay, daysInMonth)),
-      rangeTo: dateStr(endDay),
-      label: `Week ${week} of ${new Date(year, month - 1, 1).toLocaleString("en-US", { month: "long", year: "numeric" })} (${dateStr(startDay)} to ${dateStr(endDay)})`,
-    };
-  }
-
-  // Range used by the Monthly Summary and its pivot. A custom From / To
-  // (either one may be blank) wins over Month / Week.
-  function getSummaryRange(monthValue, week, customFrom, customTo) {
-    if (customFrom || customTo) {
-      const rangeFrom = customFrom || "1970-01-01";
-      const rangeTo = customTo || todayLocal();
-      return {
-        rangeFrom,
-        rangeTo,
-        label: `Period: ${customFrom || "start"} to ${customTo || todayLocal()}`,
-      };
-    }
-    return getMonthWeekRange(monthValue, week);
-  }
-
-  // A product can exist in multiple warehouses, so the history table can have
-  // MULTIPLE rows for the same product on the same date. Summing those into a
-  // single per-(product, date) total avoids picking one warehouse's row.
-  function aggregateByProductDate(rows) {
-    const byKey = new Map(); // key = normalizedName|date
-    rows.forEach((r) => {
-      const normalizedName = (r.name ?? "").trim().toLowerCase();
-      const dateKey = `${normalizedName}|${r.inventory_date}`;
-      if (!byKey.has(dateKey)) {
-        byKey.set(dateKey, {
-          name: r.name,
-          normalizedName,
-          inventory_date: r.inventory_date,
-          beg_bal: 0,
-          incoming_bal: 0,
-          outgoing_bal: 0,
-          current_bal: 0,
-          actual_bal: 0,
-        });
-      }
-      const acc = byKey.get(dateKey);
-      acc.beg_bal += Number(r.beg_bal ?? 0);
-      acc.incoming_bal += Number(r.incoming_bal ?? 0);
-      acc.outgoing_bal += Number(r.outgoing_bal ?? 0);
-      acc.current_bal += Number(r.current_bal ?? 0);
-      acc.actual_bal += Number(r.actual_bal ?? 0);
-    });
-    return Array.from(byKey.values()).sort((a, b) =>
-      a.inventory_date < b.inventory_date ? -1 : a.inventory_date > b.inventory_date ? 1 : 0
-    );
-  }
-
-  // Fetches ALL rows matching a query, looping in fixed-size pages until a
-  // page comes back short (Supabase can enforce a server-side max-rows cap).
+  // Each product's actual_bal (summed across warehouses) from the LAST
+  // finalized date BEFORE the range starts — becomes the range's beg_bal.
   //
-  // OFFLINE: every complete result is saved under `cacheKey`. When the
-  // browser is offline (or a request fails with a network error) the saved
-  // copy is returned instead. Partial results from a failed load are never saved.
-  async function fetchAllRows(buildQuery, cacheKey) {
-    if (!isOnline()) {
-      return (cacheKey && (await getCache(cacheKey))) || [];
-    }
+  // Reads history newest-first and stops as soon as every product in `neededKeys`
+  // has its latest date fully collected, instead of downloading all history
+  // before the range (which grew every month).
+  // Returns Map<normalizedName, { date, actual }>.
+  async function fetchPriorBalances(whichTab, rangeFrom, neededKeys) {
+    const cacheKey = `records:prior2:${whichTab}:${rangeFrom}`;
+    const fromCache = async () => new Map((await getCache(cacheKey)) ?? []);
+    if (!isOnline()) return fromCache();
 
-    const PAGE_SIZE = 500;
+    const latestByKey = new Map(); // key -> { date, actual }
     let offset = 0;
-    let all = [];
+
     while (true) {
-      const { data, error } = await buildQuery().range(offset, offset + PAGE_SIZE - 1);
+      const { data, error } = await supabase
+        .from(historyTable(whichTab))
+        .select("name, inventory_date, actual_bal")
+        .lt("inventory_date", rangeFrom)
+        .order("inventory_date", { ascending: false })
+        .order("id", { ascending: false })
+        .range(offset, offset + PAGE_SIZE - 1);
+
       if (error) {
-        if (isNetworkError(error.message)) {
-          return (cacheKey && (await getCache(cacheKey))) || [];
-        }
-        console.error("[fetchAllRows] error:", error.message);
-        return all;
+        if (isNetworkError(error.message)) return fromCache();
+        console.error("[fetchPriorBalances] error:", error.message);
+        return latestByKey; // partial — not cached
       }
+
       const page = data || [];
-      all = all.concat(page);
+      for (const r of page) {
+        const key = productKey(r.name);
+        const cur = latestByKey.get(key);
+        if (!cur) {
+          latestByKey.set(key, { date: r.inventory_date, actual: Number(r.actual_bal ?? 0) });
+        } else if (cur.date === r.inventory_date) {
+          cur.actual += Number(r.actual_bal ?? 0); // another warehouse, same day
+        }
+        // older dates for an already-seen product are ignored
+      }
+
       if (page.length < PAGE_SIZE) break;
+
+      // Early stop: every needed product has a latest date AND this page has
+      // moved strictly past the oldest of those dates (so no same-day rows
+      // can still be waiting on the next page).
+      let allSeen = true;
+      let minDate = null;
+      for (const k of neededKeys) {
+        const e = latestByKey.get(k);
+        if (!e) { allSeen = false; break; }
+        if (minDate === null || e.date < minDate) minDate = e.date;
+      }
+      if (allSeen && page[page.length - 1].inventory_date < minDate) break;
+
       offset += PAGE_SIZE;
     }
 
-    if (cacheKey) setCache(cacheKey, all);
-    return all;
+    setCache(cacheKey, Array.from(latestByKey.entries()));
+    return latestByKey;
   }
 
   async function loadMonthlyProductSummary(whichTab, monthValue, week, customFrom = "", customTo = "") {
@@ -972,57 +1459,62 @@ export default function RecordsPage() {
     const { rangeFrom, rangeTo, label } = getSummaryRange(monthValue, week, customFrom, customTo);
     setSummaryMonthLabel(label);
 
-    // Each product's actual_bal (summed across warehouses) from the LAST
-    // finalized date BEFORE this range starts — becomes the range's beg_bal.
-    const priorData = await fetchAllRows(() =>
+    const c = cfg(whichTab);
+    const oc = c.outCol;
+    const selectCols = [
+      "inventory_id", "name", "inventory_date", "beg_bal", "incoming_bal", oc,
+      ...(c.hasReturn ? ["return_bal"] : []),
+      ...(c.hasBO ? ["bo_bal"] : []),
+      "current_bal", "actual_bal",
+    ].join(", ");
+
+    // The range itself first — it's small and tells us which products matter.
+    const data = await fetchAllRows((opts) =>
       supabase
         .from(historyTable(whichTab))
-        .select("name, inventory_date, actual_bal")
-        .lt("inventory_date", rangeFrom)
-        .order("inventory_date", { ascending: true }),
-      `records:prior:${whichTab}:${rangeFrom}`
-    );
-
-    const priorAggregated = aggregateByProductDate(priorData || []);
-    const priorActualByName = new Map();
-    const priorDateByName = new Map();
-    priorAggregated.forEach((r) => {
-      priorActualByName.set(r.normalizedName, r.actual_bal);
-      priorDateByName.set(r.normalizedName, r.inventory_date);
-    });
-
-    const data = await fetchAllRows(() =>
-      supabase
-        .from(historyTable(whichTab))
-        .select("inventory_id, name, inventory_date, beg_bal, incoming_bal, outgoing_bal, current_bal, actual_bal")
+        .select(selectCols, opts)
         .gte("inventory_date", rangeFrom)
         .lte("inventory_date", rangeTo)
-        .order("inventory_date", { ascending: true }),
+        .order("inventory_date", { ascending: true })
+        .order("id", { ascending: true }),
       `records:month:${whichTab}:${rangeFrom}:${rangeTo}`
     );
 
-    const aggregatedRows = aggregateByProductDate(data || []);
+    if (requestId !== summaryRequestId.current) return; // stale response
+
+    const aggregatedRows = aggregateByProductDate(data || [], oc);
+    const neededKeys = new Set(aggregatedRows.map((r) => r.normalizedName));
+
+    const prior = neededKeys.size > 0
+      ? await fetchPriorBalances(whichTab, rangeFrom, neededKeys)
+      : new Map();
+
+    if (requestId !== summaryRequestId.current) return; // stale response
+
     const byProduct = new Map();
 
     aggregatedRows.forEach((r) => {
       const key = r.normalizedName;
       if (!byProduct.has(key)) {
-        const priorActual = priorActualByName.get(key);
-        const priorDate = priorDateByName.get(key);
+        const p = prior.get(key);
         byProduct.set(key, {
           id: key,
           name: r.name,
-          beg_bal: priorActual !== undefined ? priorActual : r.beg_bal,
-          beg_bal_source: priorActual !== undefined ? priorDate : "no prior data — used stored beg_bal",
+          beg_bal: p !== undefined ? p.actual : r.beg_bal,
+          beg_bal_source: p !== undefined ? p.date : "no prior data — used stored beg_bal",
           incoming: 0,
           outgoing: 0,
+          returned: 0,
+          bo: 0,
           current_bal: r.current_bal,
           actual_bal: r.actual_bal,
         });
       }
       const acc = byProduct.get(key);
       acc.incoming += r.incoming_bal;
-      acc.outgoing += r.outgoing_bal;
+      acc.outgoing += r.out_bal;
+      acc.returned += r.return_bal;
+      acc.bo += r.bo_bal;
       acc.name = r.name;
       acc.current_bal = r.current_bal;
       acc.actual_bal = r.actual_bal;
@@ -1030,41 +1522,66 @@ export default function RecordsPage() {
 
     const result = Array.from(byProduct.values())
       .map((p) => ({ ...p, loss: p.actual_bal - p.current_bal })) // S/O computed last
-      .sort((a, b) => (a.name ?? "").localeCompare(b.name ?? "", undefined, { sensitivity: "base" }));
-
-    // Stale-response guard.
-    if (requestId !== summaryRequestId.current) return;
+      .sort((a, b) => cmp(a.name, b.name));
 
     setMonthlyRows(result);
+    setSummaryTab(whichTab);
     setSummaryLoad(false);
   }
 
+  // History / Transaction Log: show the saved copy immediately (when there is
+  // one), then replace it with fresh server data. The spinner only appears on
+  // a cache miss.
   async function loadHistory(whichTab, from, to) {
-    setHistLoad(true); setHistPage(1);
-    const data = await fetchAllRows(() => {
-      let q = supabase.from(historyTable(whichTab)).select("*")
+    const requestId = ++histRequestId.current;
+    setHistPage(1);
+    const cacheKey = `records:hist:${whichTab}:${from || ""}:${to || ""}`;
+
+    const cached = isOnline() ? await getCache(cacheKey) : null;
+    if (requestId !== histRequestId.current) return;
+    if (cached) { setHistRows(cached); setHistTab(whichTab); setHistLoad(false); }
+    else setHistLoad(true);
+
+    const data = await fetchAllRows((opts) => {
+      let q = supabase.from(historyTable(whichTab)).select("*", opts)
         .order("inventory_date", { ascending: false })
-        .order("name", { ascending: true });
+        .order("name", { ascending: true })
+        .order("id", { ascending: true });
       if (from) q = q.gte("inventory_date", from);
       if (to) q = q.lte("inventory_date", to);
       return q;
-    }, `records:hist:${whichTab}:${from || ""}:${to || ""}`);
+    }, cacheKey);
+
+    if (requestId !== histRequestId.current) return; // stale response
     setHistRows(data || []);
+    setHistTab(whichTab);
     setHistLoad(false);
   }
 
   async function loadTxLog(whichTab, from, to) {
-    setTxLoad(true); setTxPage(1);
+    const requestId = ++txRequestId.current;
+    setTxPage(1);
+    const cacheKey = `records:tx:${whichTab}:${from || ""}:${to || ""}`;
+
+    const cached = isOnline() ? await getCache(cacheKey) : null;
+    if (requestId !== txRequestId.current) return;
+    if (cached) { setTxRows(cached); setTxTab(whichTab); setTxLoad(false); }
+    else setTxLoad(true);
+
     // removed_at filter intentionally omitted — we want ALL rows including
     // deleted / undone / reverted so the status badges are visible in the log.
-    const data = await fetchAllRows(() => {
-      let q = supabase.from(txLogTable(whichTab)).select("*")
-        .order("created_at", { ascending: false });
-      if (from) q = q.gte("created_at", from);
-      if (to) q = q.lte("created_at", to + "T23:59:59.999Z");
+    const data = await fetchAllRows((opts) => {
+      let q = supabase.from(txLogTable(whichTab)).select("*", opts)
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: true });
+      if (from) q = q.gte("created_at", localDayStartISO(from));
+      if (to) q = q.lte("created_at", localDayEndISO(to));
       return q;
-    }, `records:tx:${whichTab}:${from || ""}:${to || ""}`);
+    }, cacheKey);
+
+    if (requestId !== txRequestId.current) return; // stale response
     setTxRows(data || []);
+    setTxTab(whichTab);
     setTxLoad(false);
   }
 
@@ -1076,21 +1593,21 @@ export default function RecordsPage() {
     setPivotLoad(true);
 
     const { rangeFrom, rangeTo } = getSummaryRange(monthValue, week, customFrom, customTo);
-    const fromISO = new Date(`${rangeFrom}T00:00:00`).toISOString();
-    const toISO = new Date(`${rangeTo}T23:59:59.999`).toISOString();
 
-    const data = await fetchAllRows(() =>
+    const data = await fetchAllRows((opts) =>
       supabase
         .from(txLogTable(whichTab))
-        .select("*")
-        .gte("created_at", fromISO)
-        .lte("created_at", toISO)
-        .order("created_at", { ascending: true }),
+        .select("*", opts)
+        .gte("created_at", localDayStartISO(rangeFrom))
+        .lte("created_at", localDayEndISO(rangeTo))
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true }),
       `records:pivot:${whichTab}:${rangeFrom}:${rangeTo}`
     );
 
     if (requestId !== pivotRequestId.current) return; // stale response
     setPivotRows(data || []);
+    setPivotTab(whichTab);
     setPivotLoad(false);
   }
 
@@ -1125,6 +1642,7 @@ export default function RecordsPage() {
 
   // History, tx log, and warehouse map depend on the selected tab + date filter.
   useEffect(() => {
+    lastRefresh.current = Date.now();
     loadWarehouseMap(tab);
     loadHistory(tab, dateFrom, dateTo);
     loadTxLog(tab, dateFrom, dateTo);
@@ -1142,26 +1660,6 @@ export default function RecordsPage() {
   // Collapse groups whenever the pivot field changes.
   useEffect(() => { setOpenHistGroups(new Set()); }, [histGroup]);
   useEffect(() => { setOpenTxGroups(new Set()); }, [txGroup]);
-
-  // Refetch whenever this browser tab regains focus (a finalize may have
-  // happened on the Inventory page in the meantime).
-  useEffect(() => {
-    function handleFocus() {
-      loadMonthlyProductSummary(tabRef.current, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo);
-      loadHistory(tabRef.current, dateFrom, dateTo);
-      loadTxLog(tabRef.current, dateFrom, dateTo);
-    }
-    function handleVisibility() {
-      if (document.visibilityState === "visible") handleFocus();
-    }
-    window.addEventListener("focus", handleFocus);
-    document.addEventListener("visibilitychange", handleVisibility);
-    return () => {
-      window.removeEventListener("focus", handleFocus);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dateFrom, dateTo, summaryMonthValue, summaryWeek, appliedSummaryFrom, appliedSummaryTo]);
 
   function applyDateFilter() {
     loadHistory(tab, dateFrom, dateTo);
@@ -1190,16 +1688,22 @@ export default function RecordsPage() {
     setSummaryPage(1); setHistPage(1); setTxPage(1);
   }
 
+  function changeTxKindFilter(kind) {
+    setTxKindFilter(kind);
+    setTxPage(1);
+    setOpenTxGroups(new Set());
+  }
+
   // Product lists differ per tab, so switching tabs clears the product filter.
+  // Sorts / pivots that point at a column the new tab doesn't have are reset.
   function switchTab(next) {
     if (next === tab) return;
     changeProductSearch("");
+    if (!summaryCols(next).some(([, k]) => k === sumSort.key)) setSumSort(DEFAULT_SUM_SORT);
+    if (!histCols(next).some(([, k]) => k === histSort.key)) setHistSort(DEFAULT_HIST_SORT);
+    if (!txCols(next).some(([, k]) => k === txSort.key)) setTxSort(DEFAULT_TX_SORT);
+    if (txGroup !== "none" && !txGroupOptions(next).some(([k]) => k === txGroup)) setTxGroup("none");
     setTab(next);
-  }
-
-  function resolveWarehouse(row) {
-    if (row.warehouse) return row.warehouse;
-    return inventoryWarehouseMap[row.inventory_id] ?? "—";
   }
 
   function toggleSet(setter, key) {
@@ -1211,61 +1715,101 @@ export default function RecordsPage() {
   }
 
   // ── enriched + sorted rows ────────────────────────────────────────────────
+  // Rows loaded for a different tab than the selected one are hidden (empty).
 
+  const summaryRows = useMemo(
+    () => (summaryTab === tab ? monthlyRows : []),
+    [monthlyRows, summaryTab, tab]
+  );
   const enrichedHistRows = useMemo(
-    () => histRows.map((r) => ({ ...r, _warehouse: resolveWarehouse(r) })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [histRows, inventoryWarehouseMap]
+    () => (histTab === tab ? enrichHist(histRows, tab, inventoryWarehouseMap) : []),
+    [histRows, histTab, tab, inventoryWarehouseMap]
   );
   const enrichedTxRows = useMemo(
-    () => txRows.map((r) => ({ ...r, _warehouse: resolveWarehouse(r) })),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [txRows, inventoryWarehouseMap]
+    () => (txTab === tab ? enrichTx(txRows, tab, inventoryWarehouseMap) : []),
+    [txRows, txTab, tab, inventoryWarehouseMap]
   );
+  const enrichedPivotRows = useMemo(
+    () => (pivotTab === tab ? enrichTx(pivotRows, tab, inventoryWarehouseMap) : []),
+    [pivotRows, pivotTab, tab, inventoryWarehouseMap]
+  );
+
+  const summaryBusy = summaryLoad || summaryTab !== tab;
+  const histBusy = histLoad || histTab !== tab;
+  const txBusy = txLoad || txTab !== tab;
+  const pivotBusy = pivotLoad || pivotTab !== tab;
 
   // Every product present in the currently loaded data: normalized key -> name.
   const productOptions = useMemo(() => {
     const map = new Map();
-    const add = (name) => {
-      const key = productKey(name);
-      if (key && !map.has(key)) map.set(key, name.trim());
+    const add = (key, name) => {
+      if (key && !map.has(key)) map.set(key, (name ?? "").trim());
     };
-    monthlyRows.forEach((r) => add(r.name));
-    histRows.forEach((r) => add(r.name));
-    txRows.forEach((r) => add(r.product_name));
+    summaryRows.forEach((r) => add(r.id, r.name));
+    enrichedHistRows.forEach((r) => add(r._key, r.name));
+    enrichedTxRows.forEach((r) => add(r._key, r.product_name));
     return Array.from(map.entries()).sort((a, b) => cmp(a[1], b[1]));
-  }, [monthlyRows, histRows, txRows]);
+  }, [summaryRows, enrichedHistRows, enrichedTxRows]);
 
-  function matchesProduct(name) {
-    if (!productQuery) return true;
-    const key = productKey(name);
-    return productSearch.exact ? key === productQuery : key.includes(productQuery);
-  }
+  const matchesKey = useCallback(
+    (key) => !productQuery || (productExact ? key === productQuery : key.includes(productQuery)),
+    [productQuery, productExact]
+  );
 
-  const matchCount = productQuery ? productOptions.filter(([, name]) => matchesProduct(name)).length : 0;
+  const matchCount = productQuery ? productOptions.filter(([key]) => matchesKey(key)).length : 0;
 
   // Shown in empty states and printout headers.
   const productLabel = !productQuery
     ? ""
-    : productSearch.exact
-      ? (productOptions.find(([key]) => key === productQuery)?.[1] ?? productSearch.text.trim())
-      : `matching "${productSearch.text.trim()}"`;
+    : productExact
+      ? (productOptions.find(([key]) => key === productQuery)?.[1] ?? deferredSearch.text.trim())
+      : `matching "${deferredSearch.text.trim()}"`;
+
+  const kindLabel = txKindFilter === "all"
+    ? ""
+    : (TX_KIND_FILTERS.find(([k]) => k === txKindFilter)?.[1] ?? "");
+
+  // Counts shown on the type pills (respect the product filter, not the type filter).
+  const txKindCounts = useMemo(() => {
+    const counts = { all: 0, incoming: 0, outgoing: 0, count_correction: 0, other: 0 };
+    enrichedTxRows.forEach((r) => {
+      if (!matchesKey(r._key)) return;
+      counts.all += 1;
+      counts[r._kind] += 1;
+    });
+    return counts;
+  }, [enrichedTxRows, matchesKey]);
 
   const sortedSummary = useMemo(
-    () => sortRows(monthlyRows.filter((r) => matchesProduct(r.name)), sumSort, (r, k) => (k === "name" ? r.name : raw(r[k]))),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [monthlyRows, sumSort, productQuery, productSearch.exact]
+    () => sortRows(summaryRows.filter((r) => matchesKey(r.id)), sumSort, (r, k) => (k === "name" ? r.name : raw(r[k]))),
+    [summaryRows, sumSort, matchesKey]
   );
   const sortedHist = useMemo(
-    () => sortRows(enrichedHistRows.filter((r) => matchesProduct(r.name)), histSort, histGet),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [enrichedHistRows, histSort, productQuery, productSearch.exact]
+    () => sortRows(enrichedHistRows.filter((r) => matchesKey(r._key)), histSort, histGet),
+    [enrichedHistRows, histSort, matchesKey]
   );
   const sortedTx = useMemo(
-    () => sortRows(enrichedTxRows.filter((r) => matchesProduct(r.product_name)), txSort, txGet),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [enrichedTxRows, txSort, productQuery, productSearch.exact]
+    () => sortRows(
+      enrichedTxRows.filter((r) => matchesKey(r._key) && (txKindFilter === "all" || r._kind === txKindFilter)),
+      txSort,
+      txGet
+    ),
+    [enrichedTxRows, txSort, matchesKey, txKindFilter]
   );
+
+  // Pivot rows grouped by product ONCE (only for products that are open),
+  // instead of re-filtering every pivot row once per open product per render.
+  const pivotByProduct = useMemo(() => {
+    const map = new Map();
+    if (pivotOpen.size === 0) return map;
+    enrichedPivotRows.forEach((r) => {
+      if (!pivotOpen.has(r._key)) return;
+      if (txKindFilter !== "all" && r._kind !== txKindFilter) return;
+      if (!map.has(r._key)) map.set(r._key, []);
+      map.get(r._key).push(r);
+    });
+    return map;
+  }, [enrichedPivotRows, pivotOpen, txKindFilter]);
 
   // "Pivot all" only affects the products currently shown.
   const allPivotOpen = sortedSummary.length > 0 && sortedSummary.every((p) => pivotOpen.has(p.id));
@@ -1285,7 +1829,7 @@ export default function RecordsPage() {
     [sortedHist, histGroup]
   );
   const txGroups = useMemo(
-    () => (txGroup === "none" ? [] : groupRows(sortedTx, TX_GROUP_KEY[txGroup])),
+    () => (txGroup === "none" ? [] : groupRows(sortedTx, TX_GROUP_KEY[txGroup] ?? TX_GROUP_KEY.product)),
     [sortedTx, txGroup]
   );
 
@@ -1300,8 +1844,8 @@ export default function RecordsPage() {
     tab, dateFrom, dateTo,
     histRows: sortedHist.map((r) => ({ ...r, warehouse: r._warehouse })),
     txRows: sortedTx.map((r) => ({ ...r, warehouse: r._warehouse })),
-    hasSupplier: hasSupplierCol(tab),
     product: productLabel,
+    kindLabel,
   });
 
   // ── derived ───────────────────────────────────────────────────────────────
@@ -1313,77 +1857,15 @@ export default function RecordsPage() {
   const summarySlice = sortedSummary.slice((summaryPage - 1) * PAGE, summaryPage * PAGE);
   const summaryPages = Math.ceil(sortedSummary.length / PAGE);
 
-  const txCols = TX_COLS.filter(([, k]) => k !== "supplier_name" || hasSupplierCol(tab));
+  const sumColDefs = summaryCols(tab);
+  const histColDefs = histCols(tab);
+  const txColDefs = txCols(tab);
+  const pivotHeaderLabels = pivotHeaders(tab);
+  const txGroupOpts = txGroupOptions(tab);
 
-  // ── row renderers (shared by flat and grouped views) ──────────────────────
-
-  function renderHistRow(row) {
-    return (
-      <tr key={row.id} className="hover:bg-gray-50 transition-colors">
-        <td className="px-4 py-2.5 text-black whitespace-nowrap">{row.inventory_date}</td>
-        <td className="px-4 py-2.5 font-medium text-black">{row.name}</td>
-        <td className="px-4 py-2.5 text-black">{fmt(row.beg_bal)}</td>
-        <td className="px-4 py-2.5 text-green-600 font-medium">{fmt(row.incoming_bal)}</td>
-        <td className="px-4 py-2.5 text-red-500 font-medium">{fmt(row.outgoing_bal)}</td>
-        <td className="px-4 py-2.5 text-black font-semibold">{fmt(row.current_bal)}</td>
-        <td className="px-4 py-2.5 text-black">{fmt(row.actual_bal)}</td>
-        <td className="px-4 py-2.5">{renderLoss(row.loss)}</td>
-        <td className="px-4 py-2.5 text-black whitespace-nowrap">{row._warehouse}</td>
-        <td className="px-4 py-2.5 text-black whitespace-nowrap text-xs">{fmtDateTime(row.created_at)}</td>
-      </tr>
-    );
-  }
-
-  function renderTxRow(row) {
-    const status = getTxStatus(row);
-    const removed = isRemovedStatus(status);
-    const isManip = row.transaction_source === "manipulated";
-    const isCorr = row.transaction_type === "count_correction";
-    const dimClass = removed ? "opacity-50 line-through" : "";
-    const rowBg =
-      status === "deleted" ? "bg-red-50/40 border-l-4 border-red-300" :
-        status === "undone_item" ? "bg-gray-50/70 border-l-4 border-slate-300" :
-          status === "undone_session" ? "bg-gray-50/70 border-l-4 border-slate-300" :
-            status === "undone" ? "bg-gray-50/70 border-l-4 border-slate-300" :
-              status === "reverted" ? "bg-orange-50/40 border-l-4 border-orange-300" :
-                isCorr ? "bg-purple-50/30" : "";
-
-    return (
-      <tr key={row.id} className={`hover:bg-gray-50 transition-colors ${rowBg}`}>
-        <td className={`px-4 py-2.5 text-black whitespace-nowrap text-xs ${dimClass}`}>{fmtDateTime(row.created_at)}</td>
-        <td className={`px-4 py-2.5 text-black whitespace-nowrap text-xs ${dimClass}`}>{fmtDateTime(row.finalized_at)}</td>
-        <td className={`px-4 py-2.5 font-medium text-black ${dimClass}`}>{row.product_name}</td>
-        <td className="px-4 py-2.5">
-          <span className={dimClass}>
-            {isCorr ? <Badge color="purple">🔢 Count correction</Badge> : <Badge color="blue">Stock movement</Badge>}
-          </span>
-        </td>
-        <td className="px-4 py-2.5">
-          <span className={dimClass}>
-            {isManip ? <Badge color="amber">⚙ Manual</Badge> : <Badge color="gray">📋 Ordered</Badge>}
-          </span>
-        </td>
-        <td className="px-4 py-2.5"><TxStatusBadge row={row} /></td>
-        <td className={`px-4 py-2.5 text-green-600 font-medium ${dimClass}`}>
-          {Number(row.incoming_bal) > 0 ? fmt(row.incoming_bal) : <span className="text-gray-300">—</span>}
-        </td>
-        <td className={`px-4 py-2.5 text-red-500 font-medium ${dimClass}`}>
-          {Number(row.outgoing_bal) > 0 ? fmt(row.outgoing_bal) : <span className="text-gray-300">—</span>}
-        </td>
-        <td className={`px-4 py-2.5 text-black ${dimClass}`}>
-          {row.actual_bal != null ? fmt(row.actual_bal) : <span className="text-gray-300">—</span>}
-        </td>
-        <td className="px-4 py-2.5">{renderLoss(row.loss, dimClass)}</td>
-        <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.monitoring_employee ?? "—"}</td>
-        <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.representative_employee ?? "—"}</td>
-        <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.staff_employee ?? "—"}</td>
-        {hasSupplierCol(tab) && (
-          <td className={`px-4 py-2.5 text-black ${dimClass}`}>{row.supplier_name ?? "—"}</td>
-        )}
-        <td className={`px-4 py-2.5 text-black whitespace-nowrap ${dimClass}`}>{row._warehouse}</td>
-      </tr>
-    );
-  }
+  // Group-header rows leave the columns after S/O empty; this is how many.
+  // txColDefs = 6 leading + In + Out + [Return] + [BO] + Actual + S/O + rest.
+  const txGroupTailSpan = txColDefs.length - 10 - (C.hasReturn ? 1 : 0) - (C.hasBO ? 1 : 0);
 
   // ── render ────────────────────────────────────────────────────────────────
 
@@ -1430,14 +1912,12 @@ export default function RecordsPage() {
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2 mb-5 p-3 bg-white border border-gray-200 rounded-lg shadow-sm">
         <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
-          <button onClick={() => switchTab("raw")}
-            className={`px-4 py-1.5 text-sm font-medium transition-colors ${tab === "raw" ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
-            Raw
-          </button>
-          <button onClick={() => switchTab("packaging")}
-            className={`px-4 py-1.5 text-sm font-medium border-l border-gray-200 transition-colors ${tab === "packaging" ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
-            Packaging
-          </button>
+          {TABS.map((t, idx) => (
+            <button key={t} onClick={() => switchTab(t)}
+              className={`px-4 py-1.5 text-sm font-medium transition-colors ${idx > 0 ? "border-l border-gray-200" : ""} ${tab === t ? "bg-blue-600 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
+              {cfg(t).label}
+            </button>
+          ))}
         </div>
 
         <div className="w-px h-6 bg-gray-200 mx-0.5" />
@@ -1473,7 +1953,7 @@ export default function RecordsPage() {
             list="product-search-options"
             value={productSearch.text}
             onChange={(e) => changeProductSearch(e.target.value)}
-            placeholder={`Search ${CATEGORY_LABELS[tab].toLowerCase()} products…`}
+            placeholder={`Search ${C.label.toLowerCase()} products…`}
             autoComplete="off"
             className="w-64 border border-gray-300 rounded-md px-2 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
@@ -1488,7 +1968,7 @@ export default function RecordsPage() {
               Clear
             </button>
           )}
-          {productQuery && !productSearch.exact && (
+          {productQuery && !productExact && (
             <span className="text-xs text-gray-500">
               {matchCount} product{matchCount === 1 ? "" : "s"} match
             </span>
@@ -1500,7 +1980,7 @@ export default function RecordsPage() {
       <div className="mb-5">
         <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
           <SectionHeader
-            title={`Monthly Summary — ${CATEGORY_LABELS[tab]}`}
+            title={`Monthly Summary — ${C.label}`}
             count={sortedSummary.length}
             countLabel="product"
             open={summaryOpen}
@@ -1579,18 +2059,17 @@ export default function RecordsPage() {
                 {summaryMonthLabel} — beginning balance, totals, and closing balances per product
               </p>
 
-              {summaryLoad ? (
+              {summaryBusy ? (
                 <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
               ) : sortedSummary.length === 0 ? (
-                <EmptyState message={productQuery ? `No finalized days in this range for ${productSearch.exact ? productLabel : `products ${productLabel}`}.` : "No finalized days in this range yet for this category."} />
+                <EmptyState message={productQuery ? `No finalized days in this range for ${productExact ? productLabel : `products ${productLabel}`}.` : "No finalized days in this range yet for this category."} />
               ) : (
                 <>
                   <div className="overflow-x-auto mt-2">
                     <table className="w-full text-sm">
                       <thead>
                         <tr className="border-b border-gray-100 bg-gray-50">
-                          {[["Product", "name"], ["Beg Bal", "beg_bal"], ["Incoming", "incoming"], ["Outgoing", "outgoing"],
-                            ["Current Bal", "current_bal"], ["Actual Bal", "actual_bal"], ["S/O", "loss"]].map(([label, k]) => (
+                          {sumColDefs.map(([label, k]) => (
                             <SortTh key={k} label={label} k={k} sort={sumSort} onSort={(key) => setSumSort((s) => nextSort(s, key))} />
                           ))}
                           <th className="px-4 py-2.5 text-left text-xs font-medium text-gray-500 uppercase tracking-wide whitespace-nowrap">
@@ -1605,9 +2084,7 @@ export default function RecordsPage() {
                       <tbody className="divide-y divide-gray-50">
                         {summarySlice.map((p) => {
                           const isOpen = pivotOpen.has(p.id);
-                          const productTx = isOpen
-                            ? pivotRows.filter((r) => (r.product_name ?? "").trim().toLowerCase() === p.id)
-                            : [];
+                          const productTx = isOpen ? (pivotByProduct.get(p.id) ?? []) : [];
 
                           return (
                             <Fragment key={p.id}>
@@ -1616,6 +2093,8 @@ export default function RecordsPage() {
                                 <td className="px-4 py-2.5 text-black">{fmt(p.beg_bal)}</td>
                                 <td className="px-4 py-2.5 text-green-600 font-medium">{fmt(p.incoming)}</td>
                                 <td className="px-4 py-2.5 text-red-500 font-medium">{fmt(p.outgoing)}</td>
+                                {C.hasReturn && <td className="px-4 py-2.5 text-green-600 font-medium">{fmt(p.returned)}</td>}
+                                {C.hasBO && <td className="px-4 py-2.5 text-amber-600 font-medium">{fmt(p.bo)}</td>}
                                 <td className="px-4 py-2.5 text-black font-semibold">{fmt(p.current_bal)}</td>
                                 <td className="px-4 py-2.5 text-black">{fmt(p.actual_bal)}</td>
                                 <td className="px-4 py-2.5">{renderLoss(p.loss)}</td>
@@ -1634,13 +2113,14 @@ export default function RecordsPage() {
 
                               {isOpen && (
                                 <tr className="bg-gray-50/60">
-                                  <td colSpan={8} className="px-4 py-3">
+                                  <td colSpan={sumColDefs.length + 1} className="px-4 py-3">
                                     <p className="text-xs text-gray-500 mb-2">
                                       Transaction history — <span className="font-medium text-black">{p.name}</span> · {summaryMonthLabel}
-                                      {!pivotLoad && ` · ${productTx.length} entr${productTx.length === 1 ? "y" : "ies"}`}
+                                      {kindLabel && ` · ${kindLabel} only`}
+                                      {!pivotBusy && ` · ${productTx.length} entr${productTx.length === 1 ? "y" : "ies"}`}
                                     </p>
 
-                                    {pivotLoad ? (
+                                    {pivotBusy ? (
                                       <div className="py-4 text-center text-xs text-gray-500 animate-pulse">Loading…</div>
                                     ) : productTx.length === 0 ? (
                                       <div className="py-4 text-center text-xs text-gray-500">
@@ -1651,61 +2131,15 @@ export default function RecordsPage() {
                                         <table className="w-full text-xs">
                                           <thead className="sticky top-0">
                                             <tr className="border-b border-gray-100 bg-gray-50">
-                                              {[
-                                                "Created At", "Finalized At", "Type", "Source", "Status",
-                                                "In", "Out", "Actual", "S/O",
-                                                "Monitoring", "Representative", "Staff",
-                                                ...(hasSupplierCol(tab) ? ["Supplier"] : []),
-                                                "Warehouse",
-                                              ].map((h) => (
+                                              {pivotHeaderLabels.map((h) => (
                                                 <th key={h} className="px-3 py-2 text-left font-medium text-gray-500 uppercase tracking-wide whitespace-nowrap">{h}</th>
                                               ))}
                                             </tr>
                                           </thead>
                                           <tbody className="divide-y divide-gray-50">
-                                            {productTx.map((row) => {
-                                              const status = getTxStatus(row);
-                                              const removed = isRemovedStatus(status);
-                                              const isManip = row.transaction_source === "manipulated";
-                                              const isCorr = row.transaction_type === "count_correction";
-                                              const dimClass = removed ? "opacity-50 line-through" : "";
-                                              return (
-                                                <tr key={row.id} className="hover:bg-gray-50 transition-colors">
-                                                  <td className={`px-3 py-2 text-black whitespace-nowrap ${dimClass}`}>{fmtDateTime(row.created_at)}</td>
-                                                  <td className={`px-3 py-2 text-black whitespace-nowrap ${dimClass}`}>{fmtDateTime(row.finalized_at)}</td>
-                                                  <td className="px-3 py-2">
-                                                    <span className={dimClass}>
-                                                      {isCorr ? <Badge color="purple">🔢 Count correction</Badge> : <Badge color="blue">Stock movement</Badge>}
-                                                    </span>
-                                                  </td>
-                                                  <td className="px-3 py-2">
-                                                    <span className={dimClass}>
-                                                      {isManip ? <Badge color="amber">⚙ Manual</Badge> : <Badge color="gray">📋 Ordered</Badge>}
-                                                    </span>
-                                                  </td>
-                                                  <td className="px-3 py-2"><TxStatusBadge row={row} /></td>
-                                                  <td className={`px-3 py-2 text-green-600 font-medium ${dimClass}`}>
-                                                    {Number(row.incoming_bal) > 0 ? fmt(row.incoming_bal) : <span className="text-gray-300">—</span>}
-                                                  </td>
-                                                  <td className={`px-3 py-2 text-red-500 font-medium ${dimClass}`}>
-                                                    {Number(row.outgoing_bal) > 0 ? fmt(row.outgoing_bal) : <span className="text-gray-300">—</span>}
-                                                  </td>
-                                                  <td className={`px-3 py-2 text-black ${dimClass}`}>
-                                                    {row.actual_bal != null ? fmt(row.actual_bal) : <span className="text-gray-300">—</span>}
-                                                  </td>
-                                                  <td className="px-3 py-2">{renderLoss(row.loss, dimClass)}</td>
-                                                  <td className={`px-3 py-2 text-black ${dimClass}`}>{row.monitoring_employee ?? "—"}</td>
-                                                  <td className={`px-3 py-2 text-black ${dimClass}`}>{row.representative_employee ?? "—"}</td>
-                                                  <td className={`px-3 py-2 text-black ${dimClass}`}>{row.staff_employee ?? "—"}</td>
-                                                  {hasSupplierCol(tab) && (
-                                                    <td className={`px-3 py-2 text-black ${dimClass}`}>{row.supplier_name ?? "—"}</td>
-                                                  )}
-                                                  <td className={`px-3 py-2 text-black whitespace-nowrap ${dimClass}`}>
-                                                    {resolveWarehouse(row)}
-                                                  </td>
-                                                </tr>
-                                              );
-                                            })}
+                                            {productTx.map((row) => (
+                                              <TxRow key={row.id} row={row} compact />
+                                            ))}
                                           </tbody>
                                         </table>
                                       </div>
@@ -1775,24 +2209,24 @@ export default function RecordsPage() {
                 onCollapseAll={() => setOpenHistGroups(new Set())}
               />
 
-              {histLoad ? (
+              {histBusy ? (
                 <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
               ) : sortedHist.length === 0 ? (
-                <EmptyState message={productQuery ? `No finalized history found for ${productSearch.exact ? productLabel : `products ${productLabel}`}.` : "No finalized history found. Finalize a day in Inventory to see records here."} />
+                <EmptyState message={productQuery ? `No finalized history found for ${productExact ? productLabel : `products ${productLabel}`}.` : "No finalized history found. Finalize a day in Inventory to see records here."} />
               ) : (
                 <>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">
                       <thead>
                         <tr className="border-b border-gray-100 bg-gray-50">
-                          {HIST_COLS.map(([label, k]) => (
+                          {histColDefs.map(([label, k]) => (
                             <SortTh key={k} label={label} k={k} sort={histSort} onSort={(key) => setHistSort((s) => nextSort(s, key))} />
                           ))}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-gray-50">
                         {histGroup === "none"
-                          ? histSlice.map(renderHistRow)
+                          ? histSlice.map((row) => <HistRow key={row.id} row={row} />)
                           : histGroups.map((g) => {
                             const open = openHistGroups.has(g.key);
                             return (
@@ -1806,13 +2240,15 @@ export default function RecordsPage() {
                                   </td>
                                   <td className="px-4 py-2"></td>
                                   <td className="px-4 py-2 text-green-600 font-semibold">{fmt(sumBy(g.rows, (r) => r.incoming_bal))}</td>
-                                  <td className="px-4 py-2 text-red-500 font-semibold">{fmt(sumBy(g.rows, (r) => r.outgoing_bal))}</td>
+                                  <td className="px-4 py-2 text-red-500 font-semibold">{fmt(sumBy(g.rows, (r) => r._out))}</td>
+                                  {C.hasReturn && <td className="px-4 py-2 text-green-600 font-semibold">{fmt(sumBy(g.rows, (r) => r._ret))}</td>}
+                                  {C.hasBO && <td className="px-4 py-2 text-amber-600 font-semibold">{fmt(sumBy(g.rows, (r) => r._bo))}</td>}
                                   <td className="px-4 py-2"></td>
                                   <td className="px-4 py-2"></td>
                                   <td className="px-4 py-2">{renderLoss(sumBy(g.rows, (r) => r.loss))}</td>
                                   <td colSpan={2} className="px-4 py-2"></td>
                                 </tr>
-                                {open && g.rows.map(renderHistRow)}
+                                {open && g.rows.map((row) => <HistRow key={row.id} row={row} />)}
                               </Fragment>
                             );
                           })}
@@ -1866,8 +2302,10 @@ export default function RecordsPage() {
 
           {txOpen && (
             <>
+              <KindFilterBar value={txKindFilter} onChange={changeTxKindFilter} counts={txKindCounts} />
+
               <GroupBar
-                options={TX_GROUPS.filter(([k]) => k !== "supplier" || hasSupplierCol(tab))}
+                options={txGroupOpts}
                 value={txGroup}
                 onChange={setTxGroup}
                 groupCount={txGroups.length}
@@ -1875,24 +2313,28 @@ export default function RecordsPage() {
                 onCollapseAll={() => setOpenTxGroups(new Set())}
               />
 
-              {txLoad ? (
+              {txBusy ? (
                 <div className="py-10 text-center text-sm text-gray-500 animate-pulse">Loading…</div>
               ) : sortedTx.length === 0 ? (
-                <EmptyState message={productQuery ? `No transactions found for ${productSearch.exact ? productLabel : `products ${productLabel}`} in this period.` : "No transactions found for this period."} />
+                <EmptyState message={
+                  productQuery || txKindFilter !== "all"
+                    ? `No ${kindLabel ? `${kindLabel.toLowerCase()} ` : ""}transactions found${productQuery ? ` for ${productExact ? productLabel : `products ${productLabel}`}` : ""} in this period.`
+                    : "No transactions found for this period."
+                } />
               ) : (
                 <>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">
                       <thead>
                         <tr className="border-b border-gray-100 bg-gray-50">
-                          {txCols.map(([label, k]) => (
+                          {txColDefs.map(([label, k]) => (
                             <SortTh key={k} label={label} k={k} sort={txSort} onSort={(key) => setTxSort((s) => nextSort(s, key))} />
                           ))}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-gray-50">
                         {txGroup === "none"
-                          ? txSlice.map(renderTxRow)
+                          ? txSlice.map((row) => <TxRow key={row.id} row={row} />)
                           : txGroups.map((g) => {
                             const open = openTxGroups.has(g.key);
                             return (
@@ -1905,12 +2347,14 @@ export default function RecordsPage() {
                                     <span className="ml-2 text-xs font-normal text-gray-500">{g.rows.length} entr{g.rows.length === 1 ? "y" : "ies"}</span>
                                   </td>
                                   <td className="px-4 py-2 text-green-600 font-semibold">{fmt(sumBy(g.rows, (r) => r.incoming_bal))}</td>
-                                  <td className="px-4 py-2 text-red-500 font-semibold">{fmt(sumBy(g.rows, (r) => r.outgoing_bal))}</td>
+                                  <td className="px-4 py-2 text-red-500 font-semibold">{fmt(sumBy(g.rows, (r) => r._out))}</td>
+                                  {C.hasReturn && <td className="px-4 py-2 text-green-600 font-semibold">{fmt(sumBy(g.rows, (r) => r._ret))}</td>}
+                                  {C.hasBO && <td className="px-4 py-2 text-amber-600 font-semibold">{fmt(sumBy(g.rows, (r) => r._bo))}</td>}
                                   <td className="px-4 py-2"></td>
                                   <td className="px-4 py-2">{renderLoss(sumBy(g.rows, (r) => r.loss))}</td>
-                                  <td colSpan={txCols.length - 10} className="px-4 py-2"></td>
+                                  <td colSpan={txGroupTailSpan} className="px-4 py-2"></td>
                                 </tr>
-                                {open && g.rows.map(renderTxRow)}
+                                {open && g.rows.map((row) => <TxRow key={row.id} row={row} />)}
                               </Fragment>
                             );
                           })}
