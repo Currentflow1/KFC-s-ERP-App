@@ -1035,6 +1035,61 @@ const TxRow = memo(function TxRow({ row, compact = false }) {
   );
 });
 
+// ─── horizontal scroll with a bar on top ──────────────────────────────────────
+// Renders a slim scrollbar ABOVE the table that stays in sync with the real
+// one below it, so wide tables can be scrolled sideways without first
+// scrolling down to the bottom. The top bar only appears when the content
+// actually overflows.
+
+function TopScrollX({ children }) {
+  const topRef = useRef(null);
+  const bodyRef = useRef(null);
+  const [scrollW, setScrollW] = useState(0);
+  const [overflowing, setOverflowing] = useState(false);
+
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const measure = () => {
+      setScrollW(body.scrollWidth);
+      setOverflowing(body.scrollWidth > body.clientWidth + 1);
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(body);
+    if (body.firstElementChild) ro.observe(body.firstElementChild);
+    return () => ro.disconnect();
+  }, []);
+
+  // Setting scrollLeft to the value it already has fires no event,
+  // so the two bars can't ping-pong.
+  const fromTop = () => {
+    const t = topRef.current, b = bodyRef.current;
+    if (t && b && b.scrollLeft !== t.scrollLeft) b.scrollLeft = t.scrollLeft;
+  };
+  const fromBody = () => {
+    const t = topRef.current, b = bodyRef.current;
+    if (t && b && t.scrollLeft !== b.scrollLeft) t.scrollLeft = b.scrollLeft;
+  };
+
+  return (
+    <>
+      <div
+        ref={topRef}
+        onScroll={fromTop}
+        aria-hidden="true"
+        className="overflow-x-auto overflow-y-hidden border-b border-gray-100"
+        style={{ display: overflowing ? "block" : "none" }}
+      >
+        <div style={{ width: scrollW, height: 1 }} />
+      </div>
+      <div ref={bodyRef} onScroll={fromBody} className="overflow-x-auto">
+        {children}
+      </div>
+    </>
+  );
+}
+
 // ─── data-fetch helpers (no component state needed) ───────────────────────────
 
 const PAGE_SIZE = 500;
@@ -2323,7 +2378,7 @@ export default function RecordsPage() {
                 } />
               ) : (
                 <>
-                  <div className="overflow-x-auto">
+                  <TopScrollX>
                     <table className="w-full text-sm">
                       <thead>
                         <tr className="border-b border-gray-100 bg-gray-50">
@@ -2360,7 +2415,7 @@ export default function RecordsPage() {
                           })}
                       </tbody>
                     </table>
-                  </div>
+                  </TopScrollX>
                   {txGroup === "none" && txPages > 1 && (
                     <div className="px-4 py-3 border-t border-gray-100 flex items-center justify-between text-xs text-black">
                       <span>Page {txPage} of {txPages}</span>
