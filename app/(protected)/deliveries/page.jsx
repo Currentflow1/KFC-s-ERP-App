@@ -12,24 +12,30 @@ import InventoryPage from "../inventory/page";
 // ─────────────────────────────────────────────────────────────────────────────
 // Deliveries  (view-only)
 //
-//   Weekly Plan   – per agent: product × day grid with an area per day
-//   Loading Slips – every agent-trip of the week in one sortable list; click a
-//                   row to open its slip (Order, Returns, NL, Bags, transfers, Load)
-//   Weekly Total  – everything across agents
+//   Loading Slips – one row per agent for the week. Click a row to open that
+//                   agent's weekly loading sheet (Product × Mon–Sun, with the
+//                   area under each date) — same layout as the loading .xls.
+//   Weekly Total  – everything across agents (the TOTAL sheet)
 //   Order Table / Transaction Logs / Inventory – the Finished Products tabs
+//
+// DATA SOURCE: Finished Products "Load" orders from the Order Table
+// (finished_products_transaction_log: agent_employee, area, product_name,
+// load_bal, created_at). Removed / deleted orders are excluded. Each order
+// counts on the business day (Asia/Manila) it was created.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const BUSINESS_TZ = "Asia/Manila";
-const BAG_SIZE    = 50;
 const DAY_LABELS  = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const MONTHS      = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 // ── Small helpers ────────────────────────────────────────────────────────────
 
-function todayBiz() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: BUSINESS_TZ, year: "numeric", month: "2-digit", day: "2-digit",
-  }).format(new Date());
-}
+const ymdFmt = new Intl.DateTimeFormat("en-CA", {
+  timeZone: BUSINESS_TZ, year: "numeric", month: "2-digit", day: "2-digit",
+});
+function todayBiz() { return ymdFmt.format(new Date()); }
+function bizDate(iso) { return ymdFmt.format(new Date(iso)); }
+
 function addDays(ymd, n) {
   const [y, m, d] = ymd.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
@@ -43,17 +49,14 @@ function fmtShort(ymd) {
   const [y, m, d] = ymd.split("-").map(Number);
   return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 }
+// "28-Sep" (matches the loading sheet)
+function fmtDM(ymd) {
+  const [, m, d] = ymd.split("-").map(Number);
+  return `${d}-${MONTHS[m - 1]}`;
+}
 function num(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 function fmt(n) { return Number(n).toLocaleString(); }
-function sumT(t) { return Object.values(t ?? {}).reduce((a, v) => a + num(v), 0); }
-
-function lineCalc(l) {
-  const order = num(l.order_qty);
-  const ret   = num(l.returns);
-  const nl    = order - ret;
-  const tr    = sumT(l.transfers);
-  return { order, ret, nl, tr, load: ret + tr, bags: Math.round((nl / BAG_SIZE) * 10) / 10 };
-}
+function sum(a) { return a.reduce((x, y) => x + y, 0); }
 
 // ── Sorting ──────────────────────────────────────────────────────────────────
 
@@ -71,8 +74,6 @@ function nextSort(s, k) {
 
 // ── UI bits ──────────────────────────────────────────────────────────────────
 
-const inputCls =
-  "rounded-md border border-gray-200 bg-white px-2 py-1 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500";
 const thCls = "text-left px-3 py-2.5 text-xs font-medium uppercase tracking-wide text-black";
 const btnGhost =
   "px-3 py-1.5 border border-gray-200 bg-white hover:bg-gray-50 text-black text-sm font-medium rounded-md transition-colors disabled:opacity-60 disabled:cursor-not-allowed";
@@ -133,29 +134,11 @@ function LocationChips({ locations }) {
   );
 }
 
-function StatusBadge({ status }) {
-  return status === "posted" ? (
-    <span className="inline-flex items-center rounded-full bg-green-100 border border-green-200 px-2 py-0.5 text-xs font-semibold text-black">Posted</span>
-  ) : (
-    <span className="inline-flex items-center rounded-full bg-gray-100 border border-gray-200 px-2 py-0.5 text-xs font-semibold text-black">Planned</span>
-  );
-}
-
-function Field({ label, value }) {
-  return (
-    <div className="flex flex-col gap-1">
-      <span className="text-xs font-medium uppercase tracking-wide text-black">{label}</span>
-      <span className="text-sm text-black min-h-[1.25rem]">{value || "—"}</span>
-    </div>
-  );
-}
-
 // Finished Goods tabs render the existing pages, locked to Finished Products,
 // with their own outer padding / background removed.
 const EMBED_CLS = "[&>div]:!min-h-0 [&>div]:!px-0 [&>div]:!py-0 [&>div]:!bg-transparent";
 
 const TABS = [
-  { id: "plan",      label: "Weekly Plan",       group: "delivery" },
   { id: "slips",     label: "Loading Slips",     group: "delivery" },
   { id: "totals",    label: "Weekly Total",      group: "delivery" },
   { id: "orders",    label: "Order Table",       group: "finished" },
@@ -168,38 +151,37 @@ const TABS = [
 export default function Deliveries() {
   const supabase = useMemo(() => createClient(), []);
 
-  const [view, setView]           = useState("plan");
+  const [view, setView]           = useState("slips");
   const [weekStart, setWeekStart] = useState(() => mondayOf(todayBiz()));
   const weekDates = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart]);
 
-  const [agents, setAgents]         = useState([]);
-  const [agentLoc, setAgentLoc]     = useState({});   // agent name -> [locations] (from the Employees page)
-  const [agent, setAgent]           = useState("");
-  const [deliveries, setDeliveries] = useState([]);
-  const [loading, setLoading]       = useState(false);
-  const [error, setError]           = useState(null);
+  const [agentLoc, setAgentLoc] = useState({});   // agent name -> [locations] (from the Employees page)
+  const [products, setProducts] = useState([]);   // active finished product names (for the sheet rows)
+  const [loads, setLoads]       = useState([]);   // Finished Load orders for the week
+  const [loading, setLoading]   = useState(false);
+  const [error, setError]       = useState(null);
 
   // sort state per table
-  const [planSort, setPlanSort]     = useState({ key: "product", dir: "asc" });
-  const [listSort, setListSort]     = useState({ key: "location", dir: "asc" });
-  const [lineSort, setLineSort]     = useState({ key: "product", dir: "asc" });
-  const [prodSort, setProdSort]     = useState({ key: "product", dir: "asc" });
-  const [agentSort, setAgentSort]   = useState({ key: "location", dir: "asc" });
+  const [listSort, setListSort]   = useState({ key: "location", dir: "asc" });
+  const [prodSort, setProdSort]   = useState({ key: "product", dir: "asc" });
+  const [agentSort, setAgentSort] = useState({ key: "location", dir: "asc" });
 
-  // slips
-  const [slipDay, setSlipDay] = useState("all");
-  const [slipId, setSlipId]   = useState(null);
+  // the agent whose loading sheet is open
+  const [slipAgent, setSlipAgent] = useState(null);
 
   // ── Loading ───────────────────────────────────────────────────────────────
 
   useEffect(() => {
     (async () => {
       try {
-        const { data, error: e } = await supabase.from("agent_employee").select("name, location");
-        if (e) throw e;
+        const [agentRes, prodRes] = await Promise.all([
+          supabase.from("agent_employee").select("name, location"),
+          supabase.from("finished_products_static").select("name").eq("discontinued", false),
+        ]);
+        if (agentRes.error) throw agentRes.error;
         // an agent can have several locations: several rows and/or a comma-separated value
         const locs = {};
-        for (const r of data ?? []) {
+        for (const r of agentRes.data ?? []) {
           if (!r.name) continue;
           const list = (locs[r.name] ??= []);
           for (const l of String(r.location ?? "").split(/[,;/]/).map((x) => x.trim()).filter(Boolean)) {
@@ -207,12 +189,9 @@ export default function Deliveries() {
           }
         }
         setAgentLoc(locs);
-        // agents ordered by location, then by name
-        setAgents(
-          Object.keys(locs).sort(
-            (a, b) => cmp(locs[a].join(", "), locs[b].join(", ")) || cmp(a, b)
-          )
-        );
+        if (!prodRes.error) {
+          setProducts([...new Set((prodRes.data ?? []).map((p) => p.name).filter(Boolean))].sort(cmp));
+        }
       } catch (e) { setError(e.message); }
     })();
   }, [supabase]);
@@ -220,14 +199,27 @@ export default function Deliveries() {
   async function loadWeek(ws = weekStart) {
     setLoading(true); setError(null);
     try {
-      const { data, error: e } = await supabase
-        .from("deliveries")
-        .select("*, delivery_items(*)")
-        .gte("delivery_date", ws)
-        .lte("delivery_date", addDays(ws, 6))
-        .order("delivery_date");
-      if (e) throw e;
-      setDeliveries(data ?? []);
+      const start = `${ws}T00:00:00+08:00`;
+      const end   = `${addDays(ws, 7)}T00:00:00+08:00`;
+      const PAGE_SIZE = 1000;
+      let from = 0;
+      let all = [];
+      while (true) {
+        const { data, error: e } = await supabase
+          .from("finished_products_transaction_log")
+          .select("id, agent_employee, area, product_name, warehouse, load_bal, created_at")
+          .gt("load_bal", 0)
+          .is("removed_at", null)
+          .gte("created_at", start)
+          .lt("created_at", end)
+          .order("created_at", { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (e) throw e;
+        all = all.concat(data ?? []);
+        if (!data || data.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+      }
+      setLoads(all);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -237,153 +229,100 @@ export default function Deliveries() {
 
   useEffect(() => {
     loadWeek(weekStart);
-    setSlipId(null);
-    setSlipDay("all");
+    setSlipAgent(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [weekStart]);
 
-  useEffect(() => {
-    if (agent || agents.length === 0) return;
-    const withData = agents.find((a) => deliveries.some((d) => d.agent_employee === a));
-    setAgent(withData ?? agents[0]);
-  }, [agents, deliveries, agent]);
+  // ── Aggregate Load orders by agent ────────────────────────────────────────
+  // byAgent[name] = { products: { [product]: number[7] }, areas: string[][7], dayTot: number[7] }
 
-  // ── Weekly Plan data ──────────────────────────────────────────────────────
-
-  const plan = useMemo(() => {
-    const areas = {}, status = {};
-    const map = {};
-    for (const date of weekDates) {
-      const d = deliveries.find((x) => x.agent_employee === agent && x.delivery_date === date);
-      areas[date]  = d?.area ?? "";
-      status[date] = d?.status ?? null;
-      for (const it of d?.delivery_items ?? []) {
-        const q = num(it.order_qty);
-        if (q <= 0) continue;
-        const r = (map[it.product_name] ??= { name: it.product_name, qty: {}, total: 0 });
-        r.qty[date] = q;
-        r.total += q;
-      }
+  const byAgent = useMemo(() => {
+    const out = {};
+    for (const r of loads) {
+      const i = weekDates.indexOf(bizDate(r.created_at));
+      if (i < 0) continue;
+      const name = r.agent_employee || "(No agent)";
+      const a = (out[name] ??= {
+        products: {},
+        areas: Array.from({ length: 7 }, () => []),
+        dayTot: Array(7).fill(0),
+      });
+      const q = num(r.load_bal);
+      (a.products[r.product_name] ??= Array(7).fill(0))[i] += q;
+      a.dayTot[i] += q;
+      const area = String(r.area ?? "").trim();
+      if (area && !a.areas[i].includes(area)) a.areas[i].push(area);
     }
-    const rows = Object.values(map);
-    const colTotals = weekDates.map((d) => rows.reduce((a, r) => a + (r.qty[d] ?? 0), 0));
-    return { areas, status, rows, colTotals };
-  }, [deliveries, agent, weekDates]);
+    return out;
+  }, [loads, weekDates]);
 
-  const planRows = useMemo(
-    () => sortRows(plan.rows, planSort, (r, k) => k === "product" ? r.name : k === "total" ? r.total : (r.qty[k] ?? 0)),
-    [plan.rows, planSort]
-  );
-
-  // ── Loading Slips data ────────────────────────────────────────────────────
+  // ── Loading Slips list (one row per agent) ───────────────────────────────
 
   const slipList = useMemo(() => {
-    return deliveries
-      .filter((d) => slipDay === "all" || d.delivery_date === slipDay)
-      .map((d) => {
-        let order = 0, ret = 0, load = 0;
-        for (const it of d.delivery_items ?? []) {
-          const c = lineCalc({ order_qty: it.order_qty, returns: it.returns_qty, transfers: it.transfers });
-          order += c.order; ret += c.ret; load += c.load;
-        }
-        return { id: d.id, date: d.delivery_date, agent: d.agent_employee, location: (agentLoc[d.agent_employee] ?? []).join(", "), locations: agentLoc[d.agent_employee] ?? [], area: d.area ?? "", van: d.van_no ?? "", status: d.status, order, ret, load };
-      });
-  }, [deliveries, slipDay, agentLoc]);
+    return Object.entries(byAgent).map(([name, a]) => {
+      const allAreas = [...new Set(a.areas.flat())];
+      return {
+        agent: name,
+        locations: agentLoc[name] ?? [],
+        location: (agentLoc[name] ?? []).join(", "),
+        areas: allAreas.join(", "),
+        days: a.dayTot.filter((t) => t > 0).length,
+        total: sum(a.dayTot),
+      };
+    });
+  }, [byAgent, agentLoc]);
 
-  // Sort by the chosen column; ties fall back to location, then agent, then date.
-  // (Choosing Location therefore sorts by location, then agent.)
+  // Sort by the chosen column; ties fall back to location, then agent.
   const slipListSorted = useMemo(() => {
     const m = listSort.dir === "asc" ? 1 : -1;
     return [...slipList].sort(
       (a, b) =>
         m * cmp(a[listSort.key], b[listSort.key]) ||
         cmp(a.location, b.location) ||
-        cmp(a.agent, b.agent) ||
-        cmp(a.date, b.date)
+        cmp(a.agent, b.agent)
     );
   }, [slipList, listSort]);
 
-  const slip = useMemo(() => {
-    const d = deliveries.find((x) => x.id === slipId);
-    if (!d) return null;
-    const lines = [];
-    for (const it of d.delivery_items ?? []) {
-      if (num(it.order_qty) > 0 || num(it.returns_qty) > 0 || sumT(it.transfers) > 0) {
-        lines.push({
-          product_name: it.product_name,
-          order_qty: num(it.order_qty),
-          returns: num(it.returns_qty),
-          transfers: it.transfers ?? {},
-        });
-      }
-    }
-    const warehouses = [...new Set(lines.flatMap((l) => Object.keys(l.transfers).filter((w) => num(l.transfers[w]) > 0)))].sort();
-    return {
-      agent: d.agent_employee, date: d.delivery_date, status: d.status, area: d.area,
-      van_no: d.van_no, serial_no: d.serial_no, returns_warehouse: d.returns_warehouse,
-      lines, warehouses,
-    };
-  }, [deliveries, slipId]);
+  // ── The open loading sheet ────────────────────────────────────────────────
 
-  const slipLines = useMemo(() => {
+  const slip = slipAgent ? byAgent[slipAgent] ?? null : null;
+
+  const sheetProducts = useMemo(() => {
     if (!slip) return [];
-    return sortRows(slip.lines, lineSort, (l, k) => {
-      if (k === "product") return l.product_name;
-      if (k.startsWith("wh:")) return num(l.transfers[k.slice(3)]);
-      return lineCalc(l)[k];
-    });
-  }, [slip, lineSort]);
-
-  const slipTotals = useMemo(() => {
-    if (!slip) return null;
-    const t = { order: 0, ret: 0, nl: 0, load: 0, bags: 0, byWh: {} };
-    for (const l of slip.lines) {
-      const c = lineCalc(l);
-      t.order += c.order; t.ret += c.ret; t.nl += c.nl; t.load += c.load; t.bags += c.bags;
-      for (const w of slip.warehouses) t.byWh[w] = (t.byWh[w] ?? 0) + num(l.transfers[w]);
-    }
-    return t;
-  }, [slip]);
+    const names = [...products];
+    for (const n of Object.keys(slip.products)) if (!names.includes(n)) names.push(n);
+    return names;
+  }, [slip, products]);
 
   // ── Weekly Total data ─────────────────────────────────────────────────────
 
   const totals = useMemo(() => {
-    const prod = {}, byAgent = {}, areas = {};
+    const prod = {};
     const dayTot = Array(7).fill(0);
-    for (const d of deliveries) {
-      const i = weekDates.indexOf(d.delivery_date);
-      if (i < 0) continue;
-      byAgent[d.agent_employee] ??= Array(7).fill(0);
-      areas[d.agent_employee] ??= Array(7).fill("");
-      if (d.area) areas[d.agent_employee][i] = d.area;
-      for (const it of d.delivery_items ?? []) {
-        const q = num(it.order_qty);
-        if (!q) continue;
-        prod[it.product_name] ??= Array(7).fill(0);
-        prod[it.product_name][i] += q;
-        byAgent[d.agent_employee][i] += q;
-        dayTot[i] += q;
+    for (const a of Object.values(byAgent)) {
+      for (const [p, days] of Object.entries(a.products)) {
+        prod[p] ??= Array(7).fill(0);
+        days.forEach((q, i) => { prod[p][i] += q; dayTot[i] += q; });
       }
     }
-    const sum = (a) => a.reduce((x, y) => x + y, 0);
     return {
-      prodRows:  Object.entries(prod).map(([name, days]) => ({ name, days, week: sum(days) })),
+      prodRows: Object.entries(prod).map(([name, days]) => ({ name, days, week: sum(days) })),
       // one row per agent + location, so an agent with several locations appears under each one
-      agentRows: Object.entries(byAgent).flatMap(([name, days]) => {
+      agentRows: Object.entries(byAgent).flatMap(([name, a]) => {
         const locs = agentLoc[name]?.length ? agentLoc[name] : [""];
         return locs.map((location) => ({
           key: `${name}|${location}`,
           name,
           location,
-          days,
-          week: sum(days),
-          areas: areas[name],
+          days: a.dayTot,
+          week: sum(a.dayTot),
+          areas: a.areas.map((x) => x.join(", ")),
         }));
       }),
       dayTot,
       weekTot: sum(dayTot),
     };
-  }, [deliveries, weekDates, agentLoc]);
+  }, [byAgent, agentLoc]);
 
   const prodRows = useMemo(
     () => sortRows(totals.prodRows, prodSort, (r, k) => k === "product" ? r.name : k === "week" ? r.week : r.days[Number(k)]),
@@ -409,7 +348,8 @@ export default function Deliveries() {
 
   const weekLabel  = `${fmtShort(weekStart)} – ${fmtShort(addDays(weekStart, 6))}, ${weekStart.slice(0, 4)}`;
   const thisMonday = mondayOf(todayBiz());
-  const isDeliveryView = ["plan", "slips", "totals"].includes(view);
+  const isDeliveryView = view === "slips" || view === "totals";
+  const emptyMsg = "No Load orders this week. Loads come from Order Table → Finished Products → Load.";
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -419,7 +359,7 @@ export default function Deliveries() {
       <div className="mb-5 print:hidden">
         <h1 className="text-xl font-semibold text-black">Deliveries</h1>
         <p className="text-sm text-gray-500 mt-0.5">
-          Each agent's weekly plan and loading slips, plus the Finished Products orders, logs and inventory.
+          Each agent's weekly loading slip and totals, plus the Finished Products orders, logs and inventory.
         </p>
       </div>
 
@@ -454,31 +394,7 @@ export default function Deliveries() {
           </>
         )}
 
-        {view === "plan" && (
-          <>
-            <div className="w-px h-6 bg-gray-200 mx-0.5" />
-            <select value={agent} onChange={(e) => setAgent(e.target.value)} className={`${inputCls} min-w-[180px]`}>
-              {agents.length === 0 && <option value="">No agents</option>}
-              {agents.map((a) => (
-                <option key={a} value={a}>
-                  {a}{agentLoc[a]?.length ? ` — ${agentLoc[a].join(", ")}` : ""}
-                </option>
-              ))}
-            </select>
-          </>
-        )}
-
-        {view === "slips" && (
-          <>
-            <div className="w-px h-6 bg-gray-200 mx-0.5" />
-            <select value={slipDay} onChange={(e) => setSlipDay(e.target.value)} className={inputCls}>
-              <option value="all">All days</option>
-              {weekDates.map((d, i) => <option key={d} value={d}>{DAY_LABELS[i]} {fmtShort(d)}</option>)}
-            </select>
-          </>
-        )}
-
-        {(view === "slips" || view === "totals") && (
+        {isDeliveryView && (
           <>
             <div className="w-px h-6 bg-gray-200 mx-0.5" />
             <LocationAgentSorter
@@ -491,108 +407,37 @@ export default function Deliveries() {
         {loading && isDeliveryView && <span className="ml-auto text-xs text-gray-500">Loading…</span>}
       </div>
 
-      {/* ── Weekly Plan ─────────────────────────────────────────────────── */}
-      {view === "plan" && (
-        <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
-          <div className="px-4 py-2.5 border-b border-gray-200 bg-gray-50 text-xs text-gray-500">
-            Quantities are in pieces. Click a column header to sort.
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm min-w-[900px]">
-              <thead>
-                <tr className="bg-gray-50 border-b border-gray-200">
-                  <SortTh label="Product" k="product" sort={planSort} onSort={(k) => setPlanSort((s) => nextSort(s, k))} />
-                  {weekDates.map((d, i) => (
-                    <SortTh key={d} label={DAY_LABELS[i]} k={d} right sort={planSort} onSort={(k) => setPlanSort((s) => nextSort(s, k))}>
-                      <div className="font-normal normal-case text-gray-500">{fmtShort(d)}</div>
-                      {plan.status[d] === "posted" && <div className="mt-0.5"><StatusBadge status="posted" /></div>}
-                    </SortTh>
-                  ))}
-                  <SortTh label="Total" k="total" right sort={planSort} onSort={(k) => setPlanSort((s) => nextSort(s, k))} />
-                </tr>
-                <tr className="border-b border-gray-200">
-                  <th className="px-3 py-2 text-xs font-medium uppercase tracking-wide text-black text-left">Area</th>
-                  {weekDates.map((d) => (
-                    <th key={d} className="px-3 py-2 text-xs font-normal text-black text-right">{plan.areas[d] || "—"}</th>
-                  ))}
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100">
-                {planRows.length === 0 && (
-                  <tr>
-                    <td colSpan={9} className="px-4 py-8 text-sm text-black text-center">
-                      {agent ? "No products planned this week." : "Pick an agent."}
-                    </td>
-                  </tr>
-                )}
-                {planRows.map((r) => (
-                  <tr key={r.name} className="hover:bg-gray-50 transition-colors">
-                    <td className="px-3 py-1.5 font-medium text-black whitespace-nowrap">{r.name}</td>
-                    {weekDates.map((d) => (
-                      <td key={d} className="px-3 py-1.5 text-right text-black">
-                        {r.qty[d] ? fmt(r.qty[d]) : <span className="text-gray-300">—</span>}
-                      </td>
-                    ))}
-                    <td className="px-3 py-1.5 text-right font-semibold text-black">{fmt(r.total)}</td>
-                  </tr>
-                ))}
-              </tbody>
-              {planRows.length > 0 && (
-                <tfoot>
-                  <tr className="bg-gray-50 border-t border-gray-200">
-                    <td className="px-3 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Total</td>
-                    {plan.colTotals.map((t, i) => (
-                      <td key={i} className="px-3 py-2.5 text-right font-semibold text-black">{t ? fmt(t) : "—"}</td>
-                    ))}
-                    <td className="px-3 py-2.5 text-right font-semibold text-black">{fmt(plan.colTotals.reduce((a, b) => a + b, 0))}</td>
-                  </tr>
-                </tfoot>
-              )}
-            </table>
-          </div>
-        </div>
-      )}
-
       {/* ── Loading Slips ───────────────────────────────────────────────── */}
       {view === "slips" && (
         <div className="space-y-5">
           <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden print:hidden">
             <div className="px-4 py-2.5 border-b border-gray-200 bg-gray-50 text-xs text-gray-500 flex justify-between">
-              <span>Click a row to open its slip.</span>
-              <span>{slipListSorted.length} {slipListSorted.length === 1 ? "slip" : "slips"}</span>
+              <span>Click an agent to open the weekly loading sheet.</span>
+              <span>{slipListSorted.length} {slipListSorted.length === 1 ? "agent" : "agents"}</span>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-sm min-w-[800px]">
+              <table className="w-full text-sm min-w-[700px]">
                 <thead>
                   <tr className="bg-gray-50 border-b border-gray-200">
-                    <SortTh label="Date"   k="date"  sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
                     <SortTh label="Location" k="location" sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Agent"  k="agent" sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Area"   k="area"  sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Van #"  k="van"   sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Order"  k="order" right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Returns" k="ret"  right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Load"   k="load"  right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Status" k="status" sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label="Agent"    k="agent"    sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label="Areas"    k="areas"    sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label="Days"     k="days"  right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label="Total (pcs)" k="total" right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {slipListSorted.length === 0 && (
-                    <tr><td colSpan={9} className="px-4 py-8 text-sm text-black text-center">No deliveries for this selection.</td></tr>
+                    <tr><td colSpan={5} className="px-4 py-8 text-sm text-black text-center">{loading ? "Loading…" : emptyMsg}</td></tr>
                   )}
                   {slipListSorted.map((r) => (
-                    <tr key={r.id} onClick={() => setSlipId(r.id)}
-                      className={`cursor-pointer transition-colors ${slipId === r.id ? "bg-blue-50" : "hover:bg-gray-50"}`}>
-                      <td className="px-3 py-1.5 text-black whitespace-nowrap">{fmtShort(r.date)}</td>
+                    <tr key={r.agent} onClick={() => setSlipAgent(r.agent)}
+                      className={`cursor-pointer transition-colors ${slipAgent === r.agent ? "bg-blue-50" : "hover:bg-gray-50"}`}>
                       <td className="px-3 py-1.5"><LocationChips locations={r.locations} /></td>
                       <td className="px-3 py-1.5 font-medium text-black">{r.agent}</td>
-                      <td className="px-3 py-1.5 text-black">{r.area || "—"}</td>
-                      <td className="px-3 py-1.5 text-black">{r.van || "—"}</td>
-                      <td className="px-3 py-1.5 text-right text-black">{fmt(r.order)}</td>
-                      <td className="px-3 py-1.5 text-right text-black">{fmt(r.ret)}</td>
-                      <td className="px-3 py-1.5 text-right font-semibold text-black">{fmt(r.load)}</td>
-                      <td className="px-3 py-1.5"><StatusBadge status={r.status} /></td>
+                      <td className="px-3 py-1.5 text-black">{r.areas || "—"}</td>
+                      <td className="px-3 py-1.5 text-right text-black">{r.days}</td>
+                      <td className="px-3 py-1.5 text-right font-semibold text-black">{fmt(r.total)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -600,88 +445,65 @@ export default function Deliveries() {
             </div>
           </div>
 
-          {slip && slipTotals && (
+          {slipAgent && slip && (
             <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
-              <div className="p-4 border-b border-gray-200">
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                  <h2 className="text-sm font-semibold text-black">
-                    Loading slip — {slip.agent}
-                    <span className="ml-2 font-normal text-gray-500">
-                      trip {fmtShort(slip.date)} · load {fmtShort(addDays(slip.date, -1))}
-                    </span>
-                  </h2>
-                  <div className="flex items-center gap-2">
-                    <StatusBadge status={slip.status} />
-                    <button onClick={() => window.print()} className={`${btnGhost} print:hidden`}>Print</button>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <Field label="Area" value={slip.area} />
-                  <Field label="Van #" value={slip.van_no} />
-                  <Field label="Serial no." value={slip.serial_no} />
-                  <Field label="Returns warehouse" value={slip.returns_warehouse} />
+              <div className="flex items-center justify-between px-4 py-2.5 border-b border-gray-200 bg-gray-50 print:hidden">
+                <span className="text-sm font-semibold text-black">Loading slip — {slipAgent}</span>
+                <div className="flex items-center gap-2">
+                  <button onClick={() => window.print()} className={btnGhost}>Print</button>
+                  <button onClick={() => setSlipAgent(null)} className={btnGhost}>Close</button>
                 </div>
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-sm min-w-[720px]">
+                <table className="w-full text-sm min-w-[820px] border-collapse">
                   <thead>
-                    <tr className="bg-gray-50 border-b border-gray-200">
-                      <SortTh label="Product" k="product" sort={lineSort} onSort={(k) => setLineSort((s) => nextSort(s, k))} />
-                      <SortTh label="Order"   k="order" right sort={lineSort} onSort={(k) => setLineSort((s) => nextSort(s, k))} />
-                      <SortTh label="Returns" k="ret"   right sort={lineSort} onSort={(k) => setLineSort((s) => nextSort(s, k))} />
-                      <SortTh label="NL"      k="nl"    right sort={lineSort} onSort={(k) => setLineSort((s) => nextSort(s, k))} />
-                      <SortTh label="Bags"    k="bags"  right sort={lineSort} onSort={(k) => setLineSort((s) => nextSort(s, k))} />
-                      {slip.warehouses.map((w) => (
-                        <SortTh key={w} label={w} k={`wh:${w}`} right sort={lineSort} onSort={(k) => setLineSort((s) => nextSort(s, k))} />
+                    <tr className="border-b border-gray-200">
+                      <th className="px-3 py-2 text-center text-sm font-semibold text-black uppercase" colSpan={2}>{slipAgent}</th>
+                      {weekDates.map((d, i) => (
+                        <th key={d} className="px-3 py-2 text-center text-sm font-semibold text-black border-l border-gray-200">{DAY_LABELS[i]}</th>
                       ))}
-                      <SortTh label="Load"    k="load"  right sort={lineSort} onSort={(k) => setLineSort((s) => nextSort(s, k))} />
+                    </tr>
+                    <tr className="border-b border-gray-200">
+                      <th className="px-3 py-2 text-center text-sm font-semibold text-black" colSpan={2}>{weekStart.slice(0, 4)}</th>
+                      {weekDates.map((d) => (
+                        <th key={d} className="px-3 py-2 text-center text-sm font-semibold text-black border-l border-gray-200">{fmtDM(d)}</th>
+                      ))}
+                    </tr>
+                    <tr className="border-b-2 border-gray-300">
+                      <th className="px-3 py-2 text-center text-sm font-semibold text-black uppercase" colSpan={2}>Product</th>
+                      {slip.areas.map((a, i) => (
+                        <th key={i} className="px-3 py-2 text-center text-xs font-semibold text-black border-l border-gray-200">{a.join(", ")}</th>
+                      ))}
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {slipLines.length === 0 && (
-                      <tr><td colSpan={6 + slip.warehouses.length} className="px-4 py-8 text-sm text-black text-center">No products on this slip.</td></tr>
+                  <tbody>
+                    {sheetProducts.length === 0 && (
+                      <tr><td colSpan={9} className="px-4 py-8 text-sm text-black text-center">No products.</td></tr>
                     )}
-                    {slipLines.map((l) => {
-                      const c = lineCalc(l);
-                      const short = c.nl > 0 && c.tr < c.nl;
+                    {sheetProducts.map((p, idx) => {
+                      const days = slip.products[p];
                       return (
-                        <tr key={l.product_name} className="hover:bg-gray-50 transition-colors">
-                          <td className="px-3 py-1.5 font-medium text-black whitespace-nowrap">{l.product_name}</td>
-                          <td className="px-3 py-1.5 text-right text-black">{fmt(c.order)}</td>
-                          <td className="px-3 py-1.5 text-right text-black">{c.ret ? fmt(c.ret) : "—"}</td>
-                          <td className={`px-3 py-1.5 text-right ${c.nl < 0 ? "text-amber-600" : "text-black"}`}>{fmt(c.nl)}</td>
-                          <td className="px-3 py-1.5 text-right text-gray-500">{c.bags}</td>
-                          {slip.warehouses.map((w) => (
-                            <td key={w} className="px-3 py-1.5 text-right text-black">
-                              {num(l.transfers[w]) ? fmt(num(l.transfers[w])) : <span className="text-gray-300">—</span>}
+                        <tr key={p} className="border-b border-gray-100 hover:bg-gray-50 transition-colors">
+                          <td className="w-10 pl-3 pr-1 py-1.5 text-right text-gray-500">{idx + 1}</td>
+                          <td className="px-2 py-1.5 text-black whitespace-nowrap">{p}</td>
+                          {weekDates.map((d, i) => (
+                            <td key={d} className="px-3 py-1.5 text-right text-black border-l border-gray-100">
+                              {days?.[i] ? fmt(days[i]) : ""}
                             </td>
                           ))}
-                          <td className="px-3 py-1.5 text-right font-semibold text-black">
-                            {fmt(c.load)}
-                            {short && slip.status !== "posted" && (
-                              <div className="text-[11px] font-normal text-amber-600">short {fmt(c.nl - c.tr)}</div>
-                            )}
-                          </td>
                         </tr>
                       );
                     })}
                   </tbody>
-                  {slipLines.length > 0 && (
-                    <tfoot>
-                      <tr className="bg-gray-50 border-t border-gray-200">
-                        <td className="px-3 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Total</td>
-                        <td className="px-3 py-2.5 text-right font-semibold text-black">{fmt(slipTotals.order)}</td>
-                        <td className="px-3 py-2.5 text-right font-semibold text-black">{fmt(slipTotals.ret)}</td>
-                        <td className="px-3 py-2.5 text-right font-semibold text-black">{fmt(slipTotals.nl)}</td>
-                        <td className="px-3 py-2.5 text-right font-semibold text-gray-500">{Math.round(slipTotals.bags * 10) / 10}</td>
-                        {slip.warehouses.map((w) => (
-                          <td key={w} className="px-3 py-2.5 text-right font-semibold text-black">{fmt(slipTotals.byWh[w] ?? 0)}</td>
-                        ))}
-                        <td className="px-3 py-2.5 text-right font-semibold text-black">{fmt(slipTotals.load)}</td>
-                      </tr>
-                    </tfoot>
-                  )}
+                  <tfoot>
+                    <tr className="bg-gray-50 border-t-2 border-gray-300">
+                      <td className="px-3 py-2.5 text-xs font-medium uppercase tracking-wide text-black" colSpan={2}>Total</td>
+                      {slip.dayTot.map((t, i) => (
+                        <td key={i} className="px-3 py-2.5 text-right font-semibold text-black border-l border-gray-200">{t ? fmt(t) : ""}</td>
+                      ))}
+                    </tr>
+                  </tfoot>
                 </table>
               </div>
             </div>
@@ -711,7 +533,7 @@ export default function Deliveries() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {prodRows.length === 0 && (
-                    <tr><td colSpan={9} className="px-4 py-8 text-sm text-black text-center">Nothing planned this week.</td></tr>
+                    <tr><td colSpan={9} className="px-4 py-8 text-sm text-black text-center">{loading ? "Loading…" : emptyMsg}</td></tr>
                   )}
                   {prodRows.map((r) => (
                     <tr key={r.name} className="hover:bg-gray-50">
@@ -756,7 +578,7 @@ export default function Deliveries() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {agentRows.length === 0 && (
-                    <tr><td colSpan={10} className="px-4 py-8 text-sm text-black text-center">No deliveries this week.</td></tr>
+                    <tr><td colSpan={10} className="px-4 py-8 text-sm text-black text-center">{loading ? "Loading…" : "No loads this week."}</td></tr>
                   )}
                   {agentRows.map((r) => (
                     <tr key={r.key} className="hover:bg-gray-50">

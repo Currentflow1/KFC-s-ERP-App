@@ -16,13 +16,16 @@ const STOCK_TYPE   = { INCOMING: "incoming", OUTGOING: "outgoing", RETURN: "retu
 const BUSINESS_TZ = "Asia/Manila";
 
 // Single source of truth for which tables + supplier requirement each
-// product type uses. Packaging mirrors Raw Materials (supplier required
-// on incoming stock); Finished Products has no supplier.
-// Finished Products uses a single "Agent" (Load / Return / BO) or a
-// "Janitor" (Incoming), plus Monitoring on every tab and an optional
+// product type uses. Packaging mirrors Raw Materials (supplier + receipt
+// number required on incoming stock); Finished Products has no supplier.
+// Finished Products uses a single "Agent" (Load / Return / BO) or an
+// "Employee" (Incoming), plus Monitoring on every tab and an optional
 // Pahinante on Load, instead of the Monitoring / Representative / Staff
 // trio (see `isFinished` below). Finished Products also has an "Area" on
 // every tab, picked from the locations set on agents in the Employees page.
+//
+// NOTE: the Finished Incoming "Employee" is still stored in the
+// `janitor_employee` column (any employee can be picked, not only janitors).
 const TAB_CONFIG = {
   raw: {
     tx:   "raw_materials_transaction_log",
@@ -69,6 +72,7 @@ function emptyForm() {
     pahinante_employee: "",
     area: "",
     supplier_name: "",
+    receipt_number: "",
     warehouse: "",
     product_name: "",
     bags: "",
@@ -356,13 +360,16 @@ export default function OrderTable({ lockedType = null }) {
     : (isIncoming ? "Incoming" : "Outgoing");
   const qtyLabel     = `${stockLabel} Qty`;
   const showSupplier = tabCfg.hasSupplier && isIncoming;
+  // Receipt number: proof of delivery for Raw / Packaging incoming only.
+  const showReceipt  = !isFinished && isIncoming;
 
   // Monitoring: shown on every tab for every product type
   // (Finished Products: Incoming / Load / Return / BO).
   const showMonitoring = true;
   // Representative + Staff: Raw/Packaging outgoing only (unchanged behaviour).
   const showRepStaff   = !isFinished && !isIncoming;
-  // Finished Products: Janitor on Incoming, Agent on Load / Return / BO.
+  // Finished Products: Employee on Incoming (stored in janitor_employee),
+  // Agent on Load / Return / BO.
   const showJanitor    = isFinished && isIncoming;
   const showAgent      = isFinished && !isIncoming;
   // Pahinante: Finished Load only. Change this line to widen it.
@@ -432,6 +439,23 @@ export default function OrderTable({ lockedType = null }) {
     }
     return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }));
   }, [agentAreas]);
+
+  // Finished Incoming can be tracked by anyone, not only janitors, so the
+  // Employee dropdown combines every employee list (de-duplicated by name).
+  const employeeOptions = useMemo(() => {
+    const seen = new Set();
+    const out = [];
+    for (const n of [
+      ...janitorOptions, ...monitoringOptions, ...representativeOptions,
+      ...staffOptions, ...agentOptions, ...pahinanteOptions,
+    ]) {
+      const k = String(n ?? "").trim().toLowerCase();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(n);
+    }
+    return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  }, [janitorOptions, monitoringOptions, representativeOptions, staffOptions, agentOptions, pahinanteOptions]);
 
   // Area options for the add form: the picked agent's areas, else all areas.
   const areaOptions = useMemo(() => {
@@ -873,7 +897,7 @@ export default function OrderTable({ lockedType = null }) {
 
     if (!formData.warehouse) { setError("Select a warehouse."); return; }
     if (isFinished) {
-      if (showJanitor && !formData.janitor_employee) { setError("Select a janitor."); return; }
+      if (showJanitor && !formData.janitor_employee) { setError("Select an employee."); return; }
       if (showAgent && !formData.agent_employee)     { setError("Select an agent."); return; }
       if (showMonitoring && !formData.monitoring_employee) { setError("Select a monitoring employee."); return; }
     } else {
@@ -881,6 +905,7 @@ export default function OrderTable({ lockedType = null }) {
       if (!isIncoming && !formData.representative_employee) { setError("Select a representative employee."); return; }
     }
     if (showSupplier && !formData.supplier_name) { setError("Select a supplier."); return; }
+    if (showReceipt && !formData.receipt_number.trim()) { setError("Enter the receipt number."); return; }
     if (!formData.product_name)                  { setError("Select a product."); return; }
     if (
       !Number.isInteger(bagsEntered) || bagsEntered < 0 ||
@@ -900,7 +925,8 @@ export default function OrderTable({ lockedType = null }) {
 
       const payload = {
         inventory_id,
-        // Finished Products: janitor on Incoming, agent on Load/Return/BO
+        // Finished Products: employee (janitor_employee column) on Incoming,
+        // agent on Load/Return/BO
         // (+ monitoring on every tab, pahinante on Load, area on all tabs).
         // Everything else: the usual monitoring / representative / staff trio.
         ...(isFinished
@@ -931,6 +957,7 @@ export default function OrderTable({ lockedType = null }) {
         transaction_type:         "stock_movement",
         created_by:               userId,
         ...(tabCfg.hasSupplier ? { supplier_name: isIncoming ? formData.supplier_name : null } : {}),
+        ...(!isFinished ? { receipt_number: isIncoming ? formData.receipt_number.trim() : null } : {}),
       };
 
       if (isOnline()) {
@@ -967,6 +994,9 @@ export default function OrderTable({ lockedType = null }) {
     if (isFinalized) { setError("⚠️ Today is already finalized. Undo finalize to edit orders."); return; }
     if (!isOnline())  { setError("You're offline — reconnect to save changes."); return; }
     setError(null);
+    if (showReceipt && !String(editData.receipt_number ?? "").trim()) {
+      setError("Enter the receipt number."); return;
+    }
     setSaving(true);
     try {
       const newInventoryId = await resolveInventoryId(editData.product_name, editData.warehouse);
@@ -1009,6 +1039,10 @@ export default function OrderTable({ lockedType = null }) {
         ...(tabCfg.hasSupplier ? {
           supplier_name: Number(editData.incoming_bal ?? 0) > 0
             ? (editData.supplier_name || null) : null,
+        } : {}),
+        ...(!isFinished ? {
+          receipt_number: Number(editData.incoming_bal ?? 0) > 0
+            ? (String(editData.receipt_number ?? "").trim() || null) : null,
         } : {}),
       };
       const { error: updateError } = await supabase.from(txTableName).update(updatePayload).eq("id", id);
@@ -1182,8 +1216,8 @@ export default function OrderTable({ lockedType = null }) {
           {isFinished ? (
             <>
               {showJanitor && (
-                <SearchableSelect label="Janitor" value={formData.janitor_employee}
-                  options={janitorOptions} disabled={isFinalized}
+                <SearchableSelect label="Employee" value={formData.janitor_employee}
+                  options={employeeOptions} disabled={isFinalized}
                   onChange={(v) => setFormData((p) => ({ ...p, janitor_employee: v }))} />
               )}
               {showAgent && (
@@ -1232,6 +1266,15 @@ export default function OrderTable({ lockedType = null }) {
             <SearchableSelect label="Supplier" value={formData.supplier_name}
               options={supplierOptions} disabled={isFinalized}
               onChange={(v) => setFormData((p) => ({ ...p, supplier_name: v }))} />
+          )}
+          {showReceipt && (
+            <div className="flex flex-col gap-1">
+              <label className="text-xs font-medium uppercase tracking-wide text-black">Receipt No.</label>
+              <input type="text" placeholder="e.g. OR-12345" disabled={isFinalized}
+                className="placeholder:text-black rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-100 disabled:text-black disabled:cursor-not-allowed"
+                value={formData.receipt_number}
+                onChange={(e) => setFormData((p) => ({ ...p, receipt_number: e.target.value }))} />
+            </div>
           )}
           <SearchableSelect
             label={formData.warehouse ? `Product (${formData.warehouse})` : "Product"}
@@ -1319,11 +1362,11 @@ export default function OrderTable({ lockedType = null }) {
               {search ? `No orders matching "${search}"` : `No ${stockLabel.toLowerCase()} orders found.`}
             </div>
           ) : (
-            <table className="w-full text-sm min-w-[1100px]">
+            <table className="w-full text-sm min-w-[1200px]">
               <thead>
                 <tr className="bg-gray-50 border-b border-gray-200">
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Warehouse</th>
-                  {showJanitor && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Janitor</th>}
+                  {showJanitor && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Employee</th>}
                   {showAgent && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Agent</th>}
                   {showMonitoring && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Monitoring</th>}
                   {showRepStaff && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Representative</th>}
@@ -1331,6 +1374,7 @@ export default function OrderTable({ lockedType = null }) {
                   {showPahinante && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Pahinante</th>}
                   {showArea && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Area</th>}
                   {showSupplier && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Supplier</th>}
+                  {showReceipt && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Receipt No.</th>}
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Product</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">{qtyLabel}</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-black">Date</th>
@@ -1347,7 +1391,7 @@ export default function OrderTable({ lockedType = null }) {
                       {showJanitor && (
                         <td className="px-4 py-3 min-w-[160px]">
                           {isEditing
-                            ? <SearchableSelect value={editData.janitor_employee ?? ""} options={janitorOptions} onChange={(v) => handleEditChange("janitor_employee", v)} />
+                            ? <SearchableSelect value={editData.janitor_employee ?? ""} options={employeeOptions} onChange={(v) => handleEditChange("janitor_employee", v)} />
                             : <span className="text-black">{row.janitor_employee ?? "—"}</span>}
                         </td>
                       )}
@@ -1398,6 +1442,16 @@ export default function OrderTable({ lockedType = null }) {
                           {isEditing
                             ? <SearchableSelect value={editData.supplier_name ?? ""} options={supplierOptions} onChange={(v) => handleEditChange("supplier_name", v)} />
                             : <span className="text-black">{row.supplier_name}</span>}
+                        </td>
+                      )}
+                      {showReceipt && (
+                        <td className="px-4 py-3 min-w-[140px]">
+                          {isEditing
+                            ? <input type="text"
+                                className="w-full rounded-md border border-gray-200 px-2 py-1 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                value={editData.receipt_number ?? ""}
+                                onChange={(e) => handleEditChange("receipt_number", e.target.value)} />
+                            : <span className="text-black">{row.receipt_number ?? "—"}</span>}
                         </td>
                       )}
                       <td className="px-4 py-3 font-medium text-black min-w-[200px]">

@@ -6,7 +6,8 @@ import TransactionCalendar from "./components/TransactionalCalendar";
 
 const PRODUCT_TYPE = { RAW: "raw", FINISHED: "finished", PACKAGING: "packaging" };
 
-const RAW_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, supplier_name, product_name, warehouse, incoming_bal, outgoing_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
+// `receipt_number` is only stored on Raw Materials / Packaging incoming orders.
+const RAW_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, supplier_name, receipt_number, product_name, warehouse, incoming_bal, outgoing_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
 // Finished Products store outgoing stock in `load_bal` and also have `return_bal`
 // (the old select asked for `outgoing_bal`, which that table no longer has).
 // `load_bal` is copied into `outgoing_bal` right after fetching so the rest of
@@ -14,11 +15,11 @@ const RAW_SELECT = "id, inventory_id, monitoring_employee, representative_employ
 const FIN_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, agent_employee, product_name, warehouse, incoming_bal, load_bal, return_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
 
 // packaging_transaction_log has the same columns as raw_materials_transaction_log
-// (including supplier_name), so it reuses RAW_SELECT.
+// (including supplier_name and receipt_number), so it reuses RAW_SELECT.
 const TX_CONFIG = {
-  raw: { table: "raw_materials_transaction_log", select: RAW_SELECT, hasSupplier: true, label: "Raw Materials", inv: "raw_materials_inventory", hist: "raw_materials_inventory_history" },
-  finished: { table: "finished_products_transaction_log", select: FIN_SELECT, hasSupplier: false, label: "Finished Products", inv: "finished_products_inventory", hist: "finished_products_inventory_history" },
-  packaging: { table: "packaging_transaction_log", select: RAW_SELECT, hasSupplier: true, label: "Packaging", inv: "packaging_inventory", hist: "packaging_inventory_history" },
+  raw: { table: "raw_materials_transaction_log", select: RAW_SELECT, hasSupplier: true, hasReceipt: true, label: "Raw Materials", inv: "raw_materials_inventory", hist: "raw_materials_inventory_history" },
+  finished: { table: "finished_products_transaction_log", select: FIN_SELECT, hasSupplier: false, hasReceipt: false, label: "Finished Products", inv: "finished_products_inventory", hist: "finished_products_inventory_history" },
+  packaging: { table: "packaging_transaction_log", select: RAW_SELECT, hasSupplier: true, hasReceipt: true, label: "Packaging", inv: "packaging_inventory", hist: "packaging_inventory_history" },
 };
 
 function normalizeFinished(rows) {
@@ -78,7 +79,7 @@ function downloadCSV(filename, headers, rows) {
   a.href = url; a.download = filename; a.click();
   URL.revokeObjectURL(url);
 }
-function exportTxCSV(rows, productType, hasSupplier) {
+function exportTxCSV(rows, productType, hasSupplier, hasReceipt) {
   const headers = [
     "Created At", "Finalized At", "Product", "Warehouse",
     "Type", "Source", "Status",
@@ -87,6 +88,7 @@ function exportTxCSV(rows, productType, hasSupplier) {
     "Actual", "S/O",
     "Monitoring", "Representative", "Staff",
     ...(hasSupplier ? ["Supplier"] : []),
+    ...(hasReceipt ? ["Receipt No."] : []),
     "Account Responsible",
   ];
   const data = rows.map((r) => {
@@ -104,6 +106,7 @@ function exportTxCSV(rows, productType, hasSupplier) {
       r.actual_bal ?? "", r.loss ?? "",
       r.monitoring_employee ?? "", r.representative_employee ?? "", r.staff_employee ?? "",
       ...(hasSupplier ? [r.supplier_name ?? ""] : []),
+      ...(hasReceipt ? [r.receipt_number ?? ""] : []),
       r.responsible_email ?? "",
     ];
   });
@@ -115,7 +118,7 @@ function col(value, width, align = "left") {
   const s = String(value ?? "").slice(0, width);
   return align === "right" ? s.padStart(width) : s.padEnd(width);
 }
-function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, rows, hasSupplier }) {
+function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, rows, hasSupplier, hasReceipt }) {
   const W = 150;
   const divider = "-".repeat(W);
   const title = `TRANSACTION LOG — ${productType.toUpperCase()}`;
@@ -136,7 +139,8 @@ function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, rows,
     col("In", 7, "right") + col("Out", 7, "right") +
     col("Bal.Before", 10, "right") + col("Bal.After", 10, "right") +
     col("Actual", 8, "right") + col("S/O", 8, "right") +
-    (hasSupplier ? col("Supplier", 14) : "")
+    (hasSupplier ? col("Supplier", 14) : "") +
+    (hasReceipt ? col("Receipt No.", 14) : "")
   );
   lines.push(divider);
   if (rows.length === 0) {
@@ -152,7 +156,8 @@ function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, rows,
         col((r.incoming_bal ?? 0) + (r.return_bal ?? 0) || "", 7, "right") + col(r.outgoing_bal ?? "", 7, "right") +
         col(r.balance_before, 10, "right") + col(r.balance_after, 10, "right") +
         col(r.actual_bal ?? "", 8, "right") + col(r.loss ?? "", 8, "right") +
-        (hasSupplier ? col(r.supplier_name ?? "", 14) : "")
+        (hasSupplier ? col(r.supplier_name ?? "", 14) : "") +
+        (hasReceipt ? col(r.receipt_number ?? "", 14) : "")
       );
     });
   }
@@ -430,6 +435,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
       r.staff_employee ?? null,
       r.agent_employee ?? null,
       r.supplier_name ?? null,
+      r.receipt_number ?? null,
       r.responsible_email ?? null,
       stockType,
       source,
@@ -456,6 +462,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
     productType, dateFrom, dateTo, selectedDate,
     rows: filteredLogs,
     hasSupplier: cfg.hasSupplier,
+    hasReceipt: cfg.hasReceipt,
   });
 
   return (
@@ -470,7 +477,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <IconButton
-            onClick={() => exportTxCSV(filteredLogs, productType, cfg.hasSupplier)}
+            onClick={() => exportTxCSV(filteredLogs, productType, cfg.hasSupplier, cfg.hasReceipt)}
             title="Export transaction log as CSV"
             disabled={filteredLogs.length === 0}
           >
@@ -587,7 +594,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search products, source, type, status…"
+            placeholder="Search products, source, type, status, receipt no…"
             className="text-black w-full max-w-xs border border-gray-200 rounded-md px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
           {search && (
@@ -634,7 +641,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
                     : "No results for that search."}
             </div>
           ) : (
-            <table className="w-full text-sm min-w-[1900px]">
+            <table className="w-full text-sm min-w-[2000px]">
               <thead>
                 <tr className="bg-gray-50 border-b border-gray-200">
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Source</th>
@@ -647,6 +654,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Actual Count</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">S/O</th>
                   {cfg.hasSupplier && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Supplier</th>}
+                  {cfg.hasReceipt && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Receipt No.</th>}
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Monitoring</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Representative</th>
                   <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Staff</th>
@@ -796,6 +804,19 @@ export default function TransactionLogsTable({ lockedType = null }) {
                       {cfg.hasSupplier && (
                         <td className={`px-4 py-3 text-gray-600 ${isRemoved ? "opacity-50 line-through" : ""}`}>
                           {row.supplier_name ?? <span className="text-gray-300">—</span>}
+                        </td>
+                      )}
+
+                      {/* Receipt No. — proof for incoming (Raw / Packaging) */}
+                      {cfg.hasReceipt && (
+                        <td className="px-4 py-3">
+                          {isIncoming && row.receipt_number ? (
+                            <span className={`font-mono text-xs font-semibold px-2 py-0.5 rounded-md bg-gray-100 text-gray-700 ${isRemoved ? "opacity-50 line-through" : ""}`}>
+                              {row.receipt_number}
+                            </span>
+                          ) : (
+                            <span className="text-gray-300">—</span>
+                          )}
                         </td>
                       )}
 
