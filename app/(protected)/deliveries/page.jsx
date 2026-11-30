@@ -94,6 +94,62 @@ function SortTh({ label, k, sort, onSort, right = false, children }) {
   );
 }
 
+// ── Print ────────────────────────────────────────────────────────────────────
+// Opens the slip alone in a clean window (no site header / sidebar) sized to fit
+// one page, then prints it. @page margin is 0 so the browser's own header/footer
+// (date, title, URL) is not printed either; the body padding is the real margin.
+function escHtml(v) {
+  return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function printSlip({ agent, slip, productNames, weekDates, weekStart, weekLabel }) {
+  const days = weekDates.map((d, i) => ({ label: DAY_LABELS[i], date: fmtDM(d) }));
+  const th = (t, extra = "") => `<th ${extra}>${escHtml(t)}</th>`;
+  const rows = productNames.map((p, idx) => {
+    const q = slip.products[p];
+    return `<tr><td class="n">${idx + 1}</td><td class="p">${escHtml(p)}</td>` +
+      weekDates.map((_, i) => `<td class="q">${q?.[i] ? fmt(q[i]) : ""}</td>`).join("") + `</tr>`;
+  }).join("");
+  const html = `<!DOCTYPE html>
+<html><head><meta charset="utf-8" /><title>Loading slip — ${escHtml(agent)}</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  @page { size: A4 portrait; margin: 0; }
+  body { font-family: Arial, Helvetica, sans-serif; font-size: 8pt; color:#000; background:#fff; padding: 8mm 8mm; }
+  h1 { font-size: 10pt; font-weight: 600; margin-bottom: 3mm; }
+  table { width:100%; border-collapse:collapse; table-layout:fixed; }
+  th, td { border:1px solid #888; padding:1px 4px; line-height:1.25; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  th { font-weight:600; text-align:center; background:#f3f3f3; }
+  th.area { white-space:normal; font-size:7.5pt; }
+  td.n { text-align:right; color:#555; }
+  td.p { text-align:left; }
+  td.q { text-align:right; }
+  col.cn { width:6%; } col.cp { width:22%; } col.cd { width:10.3%; }
+  thead { display: table-header-group; }
+  tr { page-break-inside: avoid; }
+  tfoot td { font-weight:600; background:#f3f3f3; border-top:2px solid #444; }
+</style></head>
+<body>
+<h1>Loading slip — ${escHtml(agent)} · ${escHtml(weekLabel)}</h1>
+<table>
+  <colgroup><col class="cn"><col class="cp">${weekDates.map(() => '<col class="cd">').join("")}</colgroup>
+  <thead>
+    <tr>${th(agent, 'colspan="2"')}${days.map((d) => th(d.label)).join("")}</tr>
+    <tr>${th(weekStart.slice(0, 4), 'colspan="2"')}${days.map((d) => th(d.date)).join("")}</tr>
+    <tr>${th("Area", 'colspan="2"')}${slip.areas.map((a) => th(a.join(", "), 'class="area"')).join("")}</tr>
+    <tr>${th("Product", 'colspan="2"')}${days.map(() => th("")).join("")}</tr>
+  </thead>
+  <tbody>${rows}</tbody>
+  <tfoot><tr><td colspan="2">Total</td>${slip.dayTot.map((t) => `<td class="q">${t ? fmt(t) : ""}</td>`).join("")}</tr></tfoot>
+</table>
+<script>window.onload=function(){window.print();}<\/script>
+</body></html>`;
+  const win = window.open("", "_blank", "width=900,height=1000");
+  if (!win) { alert("Pop-up blocked — please allow pop-ups for this page."); return; }
+  win.document.open();
+  win.document.write(html);
+  win.document.close();
+}
+
 // Finished Goods tabs render the existing pages, locked to Finished Products,
 // with their own outer padding / background removed.
 const EMBED_CLS = "[&>div]:!min-h-0 [&>div]:!px-0 [&>div]:!py-0 [&>div]:!bg-transparent";
@@ -366,13 +422,9 @@ export default function Deliveries() {
               <div className="flex items-center justify-between px-4 py-2.5 border-b border-gray-200 bg-gray-50 print:hidden">
                 <span className="text-sm font-semibold text-black">Loading slip — {slipAgent}</span>
                 <div className="flex items-center gap-2">
-                  <button onClick={() => window.print()} className={btnGhost}>Print</button>
+                  <button onClick={() => printSlip({ agent: slipAgent, slip, productNames: sheetProducts, weekDates, weekStart, weekLabel })} className={btnGhost}>Print</button>
                   <button onClick={() => setSlipAgent(null)} className={btnGhost}>Close</button>
                 </div>
-              </div>
-
-              <div className="hidden print:block px-2 pb-2 text-sm text-black">
-                Loading slip — {slipAgent} · {weekLabel}
               </div>
 
               <div className="overflow-x-auto print:overflow-visible">
