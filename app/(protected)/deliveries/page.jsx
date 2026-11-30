@@ -15,6 +15,7 @@ import InventoryPage from "../inventory/page";
 //   Loading Slips – one row per agent for the week. Click a row to open that
 //                   agent's weekly loading sheet (Product × Mon–Sun, with the
 //                   area under each date) — same layout as the loading .xls.
+//                   The Area row is included when printing.
 //   Weekly Total  – everything across agents (the TOTAL sheet)
 //   Order Table / Transaction Logs / Inventory – the Finished Products tabs
 //
@@ -93,47 +94,6 @@ function SortTh({ label, k, sort, onSort, right = false, children }) {
   );
 }
 
-// Dedicated sorter: Location → Agent, or Agent → Location, plus A→Z / Z→A.
-// Drives the same sort state the column headers use.
-function LocationAgentSorter({ sort, setSort }) {
-  const opts = [
-    { key: "location", label: "Location → Agent" },
-    { key: "agent",    label: "Agent → Location" },
-  ];
-  const active = opts.some((o) => o.key === sort.key);
-  return (
-    <div className="flex items-center gap-1.5">
-      <span className="text-xs font-medium uppercase tracking-wide text-gray-500">Sort</span>
-      <div className="flex rounded-md border border-gray-200 overflow-hidden">
-        {opts.map((o, i) => (
-          <button key={o.key} type="button"
-            onClick={() => setSort({ key: o.key, dir: sort.key === o.key ? sort.dir : "asc" })}
-            className={`px-3 py-1.5 text-sm font-medium transition-colors ${i > 0 ? "border-l border-gray-200" : ""} ${
-              sort.key === o.key ? "bg-gray-900 text-white" : "bg-white text-black hover:bg-gray-50"}`}>
-            {o.label}
-          </button>
-        ))}
-      </div>
-      <button type="button" disabled={!active} className={btnGhost}
-        title="Reverse order"
-        onClick={() => setSort({ ...sort, dir: sort.dir === "asc" ? "desc" : "asc" })}>
-        {sort.dir === "asc" ? "A → Z" : "Z → A"}
-      </button>
-    </div>
-  );
-}
-
-function LocationChips({ locations }) {
-  if (!locations?.length) return <span className="text-gray-300">—</span>;
-  return (
-    <div className="flex flex-wrap gap-1">
-      {locations.map((l) => (
-        <span key={l} className="inline-flex items-center rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">{l}</span>
-      ))}
-    </div>
-  );
-}
-
 // Finished Goods tabs render the existing pages, locked to Finished Products,
 // with their own outer padding / background removed.
 const EMBED_CLS = "[&>div]:!min-h-0 [&>div]:!px-0 [&>div]:!py-0 [&>div]:!bg-transparent";
@@ -155,16 +115,15 @@ export default function Deliveries() {
   const [weekStart, setWeekStart] = useState(() => mondayOf(todayBiz()));
   const weekDates = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart]);
 
-  const [agentLoc, setAgentLoc] = useState({});   // agent name -> [locations] (from the Employees page)
   const [products, setProducts] = useState([]);   // active finished product names (for the sheet rows)
   const [loads, setLoads]       = useState([]);   // Finished Load orders for the week
   const [loading, setLoading]   = useState(false);
   const [error, setError]       = useState(null);
 
   // sort state per table
-  const [listSort, setListSort]   = useState({ key: "location", dir: "asc" });
+  const [listSort, setListSort]   = useState({ key: "agent", dir: "asc" });
   const [prodSort, setProdSort]   = useState({ key: "product", dir: "asc" });
-  const [agentSort, setAgentSort] = useState({ key: "location", dir: "asc" });
+  const [agentSort, setAgentSort] = useState({ key: "agent", dir: "asc" });
 
   // the agent whose loading sheet is open
   const [slipAgent, setSlipAgent] = useState(null);
@@ -174,24 +133,10 @@ export default function Deliveries() {
   useEffect(() => {
     (async () => {
       try {
-        const [agentRes, prodRes] = await Promise.all([
-          supabase.from("agent_employee").select("name, location"),
-          supabase.from("finished_products_static").select("name").eq("discontinued", false),
-        ]);
-        if (agentRes.error) throw agentRes.error;
-        // an agent can have several locations: several rows and/or a comma-separated value
-        const locs = {};
-        for (const r of agentRes.data ?? []) {
-          if (!r.name) continue;
-          const list = (locs[r.name] ??= []);
-          for (const l of String(r.location ?? "").split(/[,;/]/).map((x) => x.trim()).filter(Boolean)) {
-            if (!list.includes(l)) list.push(l);
-          }
-        }
-        setAgentLoc(locs);
-        if (!prodRes.error) {
-          setProducts([...new Set((prodRes.data ?? []).map((p) => p.name).filter(Boolean))].sort(cmp));
-        }
+        const { data, error: e } = await supabase
+          .from("finished_products_static").select("name").eq("discontinued", false);
+        if (e) throw e;
+        setProducts([...new Set((data ?? []).map((p) => p.name).filter(Boolean))].sort(cmp));
       } catch (e) { setError(e.message); }
     })();
   }, [supabase]);
@@ -251,7 +196,7 @@ export default function Deliveries() {
       (a.products[r.product_name] ??= Array(7).fill(0))[i] += q;
       a.dayTot[i] += q;
       const area = String(r.area ?? "").trim();
-      if (area && !a.areas[i].includes(area)) a.areas[i].push(area);
+      if (area && !a.areas[i].some((x) => x.toLowerCase() === area.toLowerCase())) a.areas[i].push(area);
     }
     return out;
   }, [loads, weekDates]);
@@ -260,26 +205,24 @@ export default function Deliveries() {
 
   const slipList = useMemo(() => {
     return Object.entries(byAgent).map(([name, a]) => {
-      const allAreas = [...new Set(a.areas.flat())];
+      const allAreas = [];
+      for (const x of a.areas.flat()) {
+        if (!allAreas.some((y) => y.toLowerCase() === x.toLowerCase())) allAreas.push(x);
+      }
       return {
         agent: name,
-        locations: agentLoc[name] ?? [],
-        location: (agentLoc[name] ?? []).join(", "),
         areas: allAreas.join(", "),
         days: a.dayTot.filter((t) => t > 0).length,
         total: sum(a.dayTot),
       };
     });
-  }, [byAgent, agentLoc]);
+  }, [byAgent]);
 
-  // Sort by the chosen column; ties fall back to location, then agent.
+  // Sort by the chosen column; ties fall back to agent.
   const slipListSorted = useMemo(() => {
     const m = listSort.dir === "asc" ? 1 : -1;
     return [...slipList].sort(
-      (a, b) =>
-        m * cmp(a[listSort.key], b[listSort.key]) ||
-        cmp(a.location, b.location) ||
-        cmp(a.agent, b.agent)
+      (a, b) => m * cmp(a[listSort.key], b[listSort.key]) || cmp(a.agent, b.agent)
     );
   }, [slipList, listSort]);
 
@@ -307,43 +250,28 @@ export default function Deliveries() {
     }
     return {
       prodRows: Object.entries(prod).map(([name, days]) => ({ name, days, week: sum(days) })),
-      // one row per agent + location, so an agent with several locations appears under each one
-      agentRows: Object.entries(byAgent).flatMap(([name, a]) => {
-        const locs = agentLoc[name]?.length ? agentLoc[name] : [""];
-        return locs.map((location) => ({
-          key: `${name}|${location}`,
-          name,
-          location,
-          days: a.dayTot,
-          week: sum(a.dayTot),
-          areas: a.areas.map((x) => x.join(", ")),
-        }));
-      }),
+      agentRows: Object.entries(byAgent).map(([name, a]) => ({
+        key: name,
+        name,
+        days: a.dayTot,
+        week: sum(a.dayTot),
+        areas: a.areas.map((x) => x.join(", ")),
+      })),
       dayTot,
       weekTot: sum(dayTot),
     };
-  }, [byAgent, agentLoc]);
+  }, [byAgent]);
 
   const prodRows = useMemo(
     () => sortRows(totals.prodRows, prodSort, (r, k) => k === "product" ? r.name : k === "week" ? r.week : r.days[Number(k)]),
     [totals.prodRows, prodSort]
   );
-  // Sort by location, then by agent (or by agent, then location when the Agent
-  // header is chosen). Any other column sorts by its value, then location, then agent.
   const agentRows = useMemo(() => {
     const m = agentSort.dir === "asc" ? 1 : -1;
-    const get = (r, k) =>
-      k === "agent"    ? r.name :
-      k === "location" ? r.location :
-      k === "week"     ? r.week :
-      r.days[Number(k)];
-    const byLoc  = (a, b) => cmp(a.location, b.location);
-    const byName = (a, b) => cmp(a.name, b.name);
-    return [...totals.agentRows].sort((a, b) => {
-      if (agentSort.key === "location") return m * byLoc(a, b) || byName(a, b);
-      if (agentSort.key === "agent")    return m * byName(a, b) || byLoc(a, b);
-      return m * cmp(get(a, agentSort.key), get(b, agentSort.key)) || byLoc(a, b) || byName(a, b);
-    });
+    const get = (r, k) => k === "agent" ? r.name : k === "week" ? r.week : r.days[Number(k)];
+    return [...totals.agentRows].sort(
+      (a, b) => m * cmp(get(a, agentSort.key), get(b, agentSort.key)) || cmp(a.name, b.name)
+    );
   }, [totals.agentRows, agentSort]);
 
   const weekLabel  = `${fmtShort(weekStart)} – ${fmtShort(addDays(weekStart, 6))}, ${weekStart.slice(0, 4)}`;
@@ -394,16 +322,6 @@ export default function Deliveries() {
           </>
         )}
 
-        {isDeliveryView && (
-          <>
-            <div className="w-px h-6 bg-gray-200 mx-0.5" />
-            <LocationAgentSorter
-              sort={view === "slips" ? listSort : agentSort}
-              setSort={view === "slips" ? setListSort : setAgentSort}
-            />
-          </>
-        )}
-
         {loading && isDeliveryView && <span className="ml-auto text-xs text-gray-500">Loading…</span>}
       </div>
 
@@ -412,14 +330,13 @@ export default function Deliveries() {
         <div className="space-y-5">
           <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden print:hidden">
             <div className="px-4 py-2.5 border-b border-gray-200 bg-gray-50 text-xs text-gray-500 flex justify-between">
-              <span>Click an agent to open the weekly loading sheet.</span>
+              <span>Click an agent to open the weekly loading sheet. Click it again to close.</span>
               <span>{slipListSorted.length} {slipListSorted.length === 1 ? "agent" : "agents"}</span>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-sm min-w-[700px]">
+              <table className="w-full text-sm min-w-[600px]">
                 <thead>
                   <tr className="bg-gray-50 border-b border-gray-200">
-                    <SortTh label="Location" k="location" sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
                     <SortTh label="Agent"    k="agent"    sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
                     <SortTh label="Areas"    k="areas"    sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
                     <SortTh label="Days"     k="days"  right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
@@ -428,12 +345,11 @@ export default function Deliveries() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {slipListSorted.length === 0 && (
-                    <tr><td colSpan={5} className="px-4 py-8 text-sm text-black text-center">{loading ? "Loading…" : emptyMsg}</td></tr>
+                    <tr><td colSpan={4} className="px-4 py-8 text-sm text-black text-center">{loading ? "Loading…" : emptyMsg}</td></tr>
                   )}
                   {slipListSorted.map((r) => (
-                    <tr key={r.agent} onClick={() => setSlipAgent(r.agent)}
+                    <tr key={r.agent} onClick={() => setSlipAgent((cur) => (cur === r.agent ? null : r.agent))}
                       className={`cursor-pointer transition-colors ${slipAgent === r.agent ? "bg-blue-50" : "hover:bg-gray-50"}`}>
-                      <td className="px-3 py-1.5"><LocationChips locations={r.locations} /></td>
                       <td className="px-3 py-1.5 font-medium text-black">{r.agent}</td>
                       <td className="px-3 py-1.5 text-black">{r.areas || "—"}</td>
                       <td className="px-3 py-1.5 text-right text-black">{r.days}</td>
@@ -455,8 +371,12 @@ export default function Deliveries() {
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm min-w-[820px] border-collapse">
+              <div className="hidden print:block px-2 pb-2 text-sm text-black">
+                Loading slip — {slipAgent} · {weekLabel}
+              </div>
+
+              <div className="overflow-x-auto print:overflow-visible">
+                <table className="w-full text-sm min-w-[820px] print:min-w-0 border-collapse">
                   <thead>
                     <tr className="border-b border-gray-200">
                       <th className="px-3 py-2 text-center text-sm font-semibold text-black uppercase" colSpan={2}>{slipAgent}</th>
@@ -470,10 +390,16 @@ export default function Deliveries() {
                         <th key={d} className="px-3 py-2 text-center text-sm font-semibold text-black border-l border-gray-200">{fmtDM(d)}</th>
                       ))}
                     </tr>
+                    <tr className="border-b border-gray-200">
+                      <th className="px-3 py-2 text-center text-sm font-semibold text-black uppercase" colSpan={2}>Area</th>
+                      {slip.areas.map((a, i) => (
+                        <th key={i} className="px-3 py-2 text-center text-sm font-semibold text-black border-l border-gray-200">{a.join(", ")}</th>
+                      ))}
+                    </tr>
                     <tr className="border-b-2 border-gray-300">
                       <th className="px-3 py-2 text-center text-sm font-semibold text-black uppercase" colSpan={2}>Product</th>
-                      {slip.areas.map((a, i) => (
-                        <th key={i} className="px-3 py-2 text-center text-xs font-semibold text-black border-l border-gray-200">{a.join(", ")}</th>
+                      {weekDates.map((d) => (
+                        <th key={d} className="px-3 py-2 text-center text-xs font-normal text-gray-500 border-l border-gray-200">Qty</th>
                       ))}
                     </tr>
                   </thead>
@@ -567,7 +493,6 @@ export default function Deliveries() {
                 <thead>
                   <tr className="bg-gray-50 border-b border-gray-200">
                     <SortTh label="Agent" k="agent" sort={agentSort} onSort={(k) => setAgentSort((s) => nextSort(s, k))} />
-                    <SortTh label="Location" k="location" sort={agentSort} onSort={(k) => setAgentSort((s) => nextSort(s, k))} />
                     {weekDates.map((d, i) => (
                       <SortTh key={d} label={DAY_LABELS[i]} k={String(i)} right sort={agentSort} onSort={(k) => setAgentSort((s) => nextSort(s, k))}>
                         <div className="font-normal normal-case text-gray-500">{fmtShort(d)}</div>
@@ -578,12 +503,11 @@ export default function Deliveries() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {agentRows.length === 0 && (
-                    <tr><td colSpan={10} className="px-4 py-8 text-sm text-black text-center">{loading ? "Loading…" : "No loads this week."}</td></tr>
+                    <tr><td colSpan={9} className="px-4 py-8 text-sm text-black text-center">{loading ? "Loading…" : "No loads this week."}</td></tr>
                   )}
                   {agentRows.map((r) => (
                     <tr key={r.key} className="hover:bg-gray-50">
                       <td className="px-3 py-1.5 font-medium text-black whitespace-nowrap">{r.name}</td>
-                      <td className="px-3 py-1.5 text-black">{r.location || "—"}</td>
                       {r.days.map((q, i) => (
                         <td key={i} className="px-3 py-1.5 text-right text-black">
                           {q ? fmt(q) : <span className="text-gray-300">—</span>}
