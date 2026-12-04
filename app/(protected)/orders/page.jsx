@@ -7,25 +7,10 @@ import { enqueueOp, flushOutbox, OP_PENDING, OP_REJECTED } from "@/lib/outbox";
 import { getCache, setCache } from "@/lib/sync";
 
 const PRODUCT_TYPE = { RAW: "raw", FINISHED: "finished", PACKAGING: "packaging" };
-// OUTGOING is shown as "Load". RETURN and BO (bad order) are available for Finished Products only.
 const STOCK_TYPE   = { INCOMING: "incoming", OUTGOING: "outgoing", RETURN: "return", BO: "bo" };
 
-// Must match business_today() in the database. Use this same helper anywhere
-// else in the app that decides "which business day is it" (e.g. the Inventory
-// page's Finalize Day) so the client and the server never disagree.
 const BUSINESS_TZ = "Asia/Manila";
 
-// Single source of truth for which tables + supplier requirement each
-// product type uses. Packaging mirrors Raw Materials (supplier + receipt
-// number required on incoming stock); Finished Products has no supplier.
-// Finished Products uses a single "Agent" (Load / Return / BO) or an
-// "Employee" (Incoming), plus Monitoring on every tab and an optional
-// Pahinante on Load, instead of the Monitoring / Representative / Staff
-// trio (see `isFinished` below). Finished Products also has an "Area" on
-// every tab, picked from the locations set on agents in the Employees page.
-//
-// NOTE: the Finished Incoming "Employee" is still stored in the
-// `janitor_employee` column (any employee can be picked, not only janitors).
 const TAB_CONFIG = {
   raw: {
     tx:   "raw_materials_transaction_log",
@@ -60,8 +45,6 @@ function isOnline() {
   return typeof navigator === "undefined" ? true : navigator.onLine;
 }
 
-// `bags` and `qty` (pieces) are separate inputs. For Finished Products with a
-// conversion value, the saved quantity is bags × pcs_per_bag + pieces.
 function emptyForm() {
   return {
     monitoring_employee: "",
@@ -80,7 +63,10 @@ function emptyForm() {
   };
 }
 
-// Pinned to the business timezone (YYYY-MM-DD).
+function lastFormKey(productType, stockType) {
+  return `orderTable:lastForm:${productType}:${stockType}`;
+}
+
 function todayLocal() {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: BUSINESS_TZ,
@@ -90,8 +76,6 @@ function todayLocal() {
   }).format(new Date());
 }
 
-// Client-generated id so offline orders have a stable identity (React key,
-// dedupe against server rows after sync, safe deletion from the queue).
 function newId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -102,9 +86,6 @@ function newId() {
   });
 }
 
-// An agent can cover several areas. The Employees page stores them in the
-// single `location` column as a comma-separated list ("Quezon City, Pasig").
-// Keep this in sync with parseLocations() in the Employees page.
 function parseAreas(value) {
   const out = [];
   for (const l of String(value ?? "").split(/[,;]/).map((x) => x.trim()).filter(Boolean)) {
@@ -113,11 +94,6 @@ function parseAreas(value) {
   return out;
 }
 
-// ── Offline outbox helpers ────────────────────────────────────────────────
-// Orders that were added offline and are still waiting in the outbox.
-// Each queued order remembers which outbox op / which tx_log slot it came
-// from, so it can be removed precisely even if it has no id (older queue
-// entries) and without touching other orders in the same op.
 async function getQueuedOrders(txTable) {
   try {
     const ops = await db.outbox.where("status").anyOf(OP_PENDING, OP_REJECTED).sortBy("id");
@@ -298,8 +274,6 @@ function WarehouseMultiSelect({ options, selected, onChange }) {
   );
 }
 
-// `lockedType` pins the page to one product type and hides the type switcher
-// (used when this page is embedded as a tab, e.g. in Deliveries).
 export default function OrderTable({ lockedType = null }) {
   const supabase = useMemo(() => createClient(), []);
 
@@ -320,9 +294,6 @@ export default function OrderTable({ lockedType = null }) {
   const [checkingFinalization, setCheckingFinalization] = useState(false);
   const [tableWarehouseFilter, setTableWarehouseFilter] = useState([]);
 
-  // Current user — stamped onto every inserted order as `created_by` so
-  // Transaction Logs can resolve "Account Responsible" for ordered rows too
-  // (previously only manipulated rows from ManipulatePanel carried this).
   const [userId, setUserId] = useState(null);
 
   const [monitoringOptions, setMonitoringOptions]         = useState([]);
@@ -333,17 +304,12 @@ export default function OrderTable({ lockedType = null }) {
   const [pahinanteOptions, setPahinanteOptions]           = useState([]);
   const [supplierOptions, setSupplierOptions]             = useState([]);
 
-  // { [agentName]: string[] } — the areas (Employees page "locations") each agent covers.
   const [agentAreas, setAgentAreas] = useState({});
 
-  // Products shaped as { name, warehouse, pcsPerBag } — only active (non-discontinued) products.
-  // Each product can appear multiple times (once per warehouse).
-  // pcsPerBag is only populated for Finished Products.
   const [rawProducts, setRawProducts]               = useState([]);
   const [finishedProducts, setFinishedProducts]     = useState([]);
   const [packagingProducts, setPackagingProducts]   = useState([]);
 
-  // Guards against out-of-order responses when the user switches tabs quickly.
   const fetchSeq = useRef(0);
 
   const tabCfg       = TAB_CONFIG[productType] ?? TAB_CONFIG.raw;
@@ -351,8 +317,7 @@ export default function OrderTable({ lockedType = null }) {
   const isReturn     = stockType === STOCK_TYPE.RETURN;
   const isBO         = stockType === STOCK_TYPE.BO;
   const isOutgoing   = stockType === STOCK_TYPE.OUTGOING;
-  const outCol       = tabCfg.outCol;           // "outgoing_bal" or, for finished, "load_bal"
-  // Column that holds the quantity for the selected tab
+  const outCol       = tabCfg.outCol;
   const qtyCol       = isIncoming ? "incoming_bal" : isReturn ? "return_bal" : isBO ? "bo_bal" : outCol;
   const isFinished   = productType === PRODUCT_TYPE.FINISHED;
   const stockLabel   = isFinished
@@ -360,37 +325,24 @@ export default function OrderTable({ lockedType = null }) {
     : (isIncoming ? "Incoming" : "Outgoing");
   const qtyLabel     = `${stockLabel} Qty`;
   const showSupplier = tabCfg.hasSupplier && isIncoming;
-  // Receipt number: proof of delivery for Raw / Packaging incoming only.
   const showReceipt  = !isFinished && isIncoming;
 
-  // Monitoring: shown on every tab for every product type
-  // (Finished Products: Incoming / Load / Return / BO).
   const showMonitoring = true;
-  // Representative + Staff: Raw/Packaging outgoing only (unchanged behaviour).
   const showRepStaff   = !isFinished && !isIncoming;
-  // Finished Products: Employee on Incoming (stored in janitor_employee),
-  // Agent on Load / Return / BO.
   const showJanitor    = isFinished && isIncoming;
   const showAgent      = isFinished && !isIncoming;
-  // Pahinante: Finished Load only. Change this line to widen it.
   const showPahinante  = isFinished && isOutgoing;
-  // Area: every Finished Products tab (Incoming / Load / Return / BO).
   const showArea       = isFinished;
 
   const txTableName   = tabCfg.tx;
   const invTableName  = tabCfg.inv;
   const histTableName = tabCfg.hist;
 
-  // Products for the active product type
   const activeProducts =
     productType === PRODUCT_TYPE.RAW       ? rawProducts :
     productType === PRODUCT_TYPE.PACKAGING ? packagingProducts :
     finishedProducts;
 
-  // Bag conversion (Finished only). Bags and loose pieces are entered in
-  // separate inputs, and the saved quantity is always in pieces:
-  //   total pieces = (bags × pcs_per_bag) + loose pieces
-  // e.g. 6 bags × 30 + 5 pcs = 185 pcs.
   const selectedProduct = activeProducts.find(
     (p) => p.name === formData.product_name && p.warehouse === formData.warehouse
   );
@@ -402,7 +354,6 @@ export default function OrderTable({ lockedType = null }) {
   const totalQty      = bagPieces + piecesEntered;
   const usingBags     = canUseBags && bagsEntered > 0;
 
-  // "6 bags × 30 + 5 pcs" for a saved row (null when the row was entered in pieces only).
   function bagBreakdown(row) {
     const bags = Number(row.bag_qty ?? 0);
     const per  = Number(row.pcs_per_bag ?? 0);
@@ -412,24 +363,20 @@ export default function OrderTable({ lockedType = null }) {
     return `${bags} ${bags === 1 ? "bag" : "bags"} × ${per}${loose > 0 ? ` + ${loose} pcs` : ""}`;
   }
 
-  // All unique warehouses for the active product type (from active products only)
   const warehouseOptions = useMemo(() => {
     return [...new Set(activeProducts.map((p) => p.warehouse).filter(Boolean))].sort();
   }, [activeProducts]);
 
-  // Product names filtered by selected warehouse in the add form
   const productOptions = useMemo(() => {
     if (!formData.warehouse) return [...new Set(activeProducts.map((p) => p.name))];
     return activeProducts.filter((p) => p.warehouse === formData.warehouse).map((p) => p.name);
   }, [activeProducts, formData.warehouse]);
 
-  // Product names filtered by selected warehouse in edit mode
   const editProductOptions = useMemo(() => {
     if (!editData.warehouse) return [...new Set(activeProducts.map((p) => p.name))];
     return activeProducts.filter((p) => p.warehouse === editData.warehouse).map((p) => p.name);
   }, [activeProducts, editData.warehouse]);
 
-  // Every area across all agents (used when no agent is picked, e.g. Incoming).
   const allAreas = useMemo(() => {
     const out = [];
     for (const list of Object.values(agentAreas)) {
@@ -440,8 +387,6 @@ export default function OrderTable({ lockedType = null }) {
     return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true }));
   }, [agentAreas]);
 
-  // Finished Incoming can be tracked by anyone, not only janitors, so the
-  // Employee dropdown combines every employee list (de-duplicated by name).
   const employeeOptions = useMemo(() => {
     const seen = new Set();
     const out = [];
@@ -457,14 +402,11 @@ export default function OrderTable({ lockedType = null }) {
     return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
   }, [janitorOptions, monitoringOptions, representativeOptions, staffOptions, agentOptions, pahinanteOptions]);
 
-  // Area options for the add form: the picked agent's areas, else all areas.
   const areaOptions = useMemo(() => {
     if (showAgent && formData.agent_employee) return agentAreas[formData.agent_employee] ?? [];
     return allAreas;
   }, [showAgent, formData.agent_employee, agentAreas, allAreas]);
 
-  // Area options in edit mode. Keeps the row's current value selectable even if
-  // it is no longer one of the agent's areas (e.g. an older free-text entry).
   const editAreaOptions = useMemo(() => {
     const base = showAgent && editData.agent_employee
       ? (agentAreas[editData.agent_employee] ?? [])
@@ -474,8 +416,6 @@ export default function OrderTable({ lockedType = null }) {
       ? [current, ...base]
       : base;
   }, [showAgent, editData.agent_employee, editData.area, agentAreas, allAreas]);
-
-  // ── Offline detection ─────────────────────────────────────────────────────
 
   useEffect(() => {
     setOffline(!isOnline());
@@ -489,8 +429,6 @@ export default function OrderTable({ lockedType = null }) {
     };
   }, []);
 
-  // ── Load current user (for created_by stamping) ──────────────────────────
-
   useEffect(() => {
     async function loadUser() {
       if (!isOnline()) { setUserId(await getCache("userId")); return; }
@@ -503,10 +441,7 @@ export default function OrderTable({ lockedType = null }) {
       }
     }
     loadUser();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // ── Check if today is already finalized ───────────────────────────────────
 
   async function checkIfTodayFinalized() {
     const key = `orderTable:finalized:${histTableName}:${todayLocal()}`;
@@ -536,22 +471,16 @@ export default function OrderTable({ lockedType = null }) {
   useEffect(() => {
     fetchOptions();
     checkIfTodayFinalized();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     fetchRows();
     resetForm();
+    loadRememberedInputs(productType, stockType);
     checkIfTodayFinalized();
     setTableWarehouseFilter([]);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [productType, stockType]);
 
-  // ── Auto-sync queued orders ───────────────────────────────────────────────
-  // Runs when the page loads while online AND whenever the connection comes
-  // back. Flushing on load matters: if the page was reloaded (or opened)
-  // after reconnecting, there is no offline -> online event to trigger it,
-  // and queued orders would otherwise stay "Queued — not synced yet".
   const wasOffline = useRef(false);
   useEffect(() => {
     if (offline) { wasOffline.current = true; return; }
@@ -562,23 +491,12 @@ export default function OrderTable({ lockedType = null }) {
     (async () => {
       await flushOutbox();
       if (cameBack) {
-        // Refresh the cached dropdown data after a reconnect.
         await fetchOptions();
         await checkIfTodayFinalized();
       }
       await fetchRows();
     })();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [offline]);
-
-  // ── Fetch dropdown options ────────────────────────────────────────────────
-  // Only active (non-discontinued) products are fetched via !inner join filtering.
-  // Warehouse is fetched from junction tables joined to the static table,
-  // producing { name, warehouse } pairs. Discontinued products are excluded
-  // at the database level using the !inner join + .eq() filter.
-  // Finished products also carry pcs_per_bag for bag conversion.
-  // Agents also carry their location(s), which are the selectable Areas.
-  // Results are cached so the form still works offline.
 
   async function fetchOptions() {
     if (!isOnline()) {
@@ -607,17 +525,14 @@ export default function OrderTable({ lockedType = null }) {
       supabase.from("janitor_employee").select("name"),
       supabase.from("pahinante_employee").select("name"),
       supabase.from("suppliers").select("contact_person"),
-      // Join raw_materials_warehouses → raw_materials_static, excluding discontinued
       supabase
         .from("raw_materials_warehouses")
         .select("warehouse, raw_materials_static!inner(name, discontinued)")
         .eq("raw_materials_static.discontinued", false),
-      // Join finished_products_warehouses → finished_products_static, excluding discontinued
       supabase
         .from("finished_products_warehouses")
         .select("warehouse, finished_products_static!inner(name, discontinued, pcs_per_bag)")
         .eq("finished_products_static.discontinued", false),
-      // Join packaging_warehouses → packaging_static, excluding discontinued
       supabase
         .from("packaging_warehouses")
         .select("warehouse, packaging_static!inner(name, discontinued)")
@@ -632,14 +547,12 @@ export default function OrderTable({ lockedType = null }) {
     const pahinanteNames = pah.data?.map((r) => r.name) ?? [];
     const supplier       = (sup.data?.map((r) => r.contact_person) ?? []).filter((n) => n !== "N/A");
 
-    // { agentName: [areas] } from the agent's `location` column
     const areasByAgent = {};
     for (const r of agent.data ?? []) {
       if (!r.name) continue;
       areasByAgent[r.name] = parseAreas(r.location);
     }
 
-    // Flatten junction rows into { name, warehouse } pairs — only active products
     const raw = (rawJunction.data ?? [])
       .filter((r) => r.raw_materials_static?.name && !r.raw_materials_static?.discontinued)
       .map((r) => ({ name: r.raw_materials_static.name, warehouse: r.warehouse }));
@@ -671,7 +584,6 @@ export default function OrderTable({ lockedType = null }) {
       janitor: janitorNames, pahinante: pahinanteNames, supplier, raw, finished, packaging,
     });
 
-    // Cache inventory ids so orders can be tied to an inventory row while offline.
     try {
       const [r, f, p] = await Promise.all(
         ["raw", "finished", "packaging"].map((k) =>
@@ -683,11 +595,6 @@ export default function OrderTable({ lockedType = null }) {
       }
     } catch (e) { console.error("[OrderTable] inventory id cache failed:", e.message); }
   }
-
-  // ── Fetch pending orders ──────────────────────────────────────────────────
-  // Server rows (or the cached copy when offline) plus any orders still
-  // waiting in the local outbox. A sequence number discards stale responses
-  // so switching tabs quickly can't show the previous tab's rows.
 
   async function fetchRows() {
     const seq = ++fetchSeq.current;
@@ -711,7 +618,7 @@ export default function OrderTable({ lockedType = null }) {
       }
       const queued = (await getQueuedOrders(txTableName))
         .filter((q) => !serverRows.some((r) => r.id === q.id))
-        .reverse(); // newest first
+        .reverse();
       if (seq !== fetchSeq.current) return;
       setRows([...queued, ...serverRows]);
     } catch (e) {
@@ -721,8 +628,6 @@ export default function OrderTable({ lockedType = null }) {
     }
   }
 
-  // Return and BO only exist for Finished Products, so fall back to Incoming
-  // when switching to another product type while one of them is selected.
   function changeProductType(t) {
     if (lockedType) return;
     setProductType(t);
@@ -742,6 +647,27 @@ export default function OrderTable({ lockedType = null }) {
     setEditData({});
     setError(null);
     setSuccessMsg(null);
+    setSearch("");
+  }
+
+  async function loadRememberedInputs(pt, st) {
+    try {
+      const saved = await getCache(lastFormKey(pt, st));
+      if (saved) {
+        setFormData({ ...emptyForm(), ...saved, product_name: "", bags: "", qty: "" });
+      }
+    } catch (e) {
+      console.error("[OrderTable] failed to load remembered inputs:", e.message);
+    }
+  }
+
+  function clearProductAndQty() {
+    const { product_name, bags, qty, ...keep } = formData;
+    setCache(lastFormKey(productType, stockType), keep);
+    setFormData({ ...formData, product_name: "", bags: "", qty: "" });
+    setEditingId(null);
+    setEditData({});
+    setError(null);
     setSearch("");
   }
 
@@ -771,9 +697,6 @@ export default function OrderTable({ lockedType = null }) {
     });
   }
 
-  // Picking an agent narrows the Area list to that agent's areas: keep the
-  // current area if it is still valid, auto-fill when the agent has exactly
-  // one, otherwise clear it. Clearing the agent leaves the area untouched.
   function nextAreaForAgent(agentName, currentArea) {
     if (!agentName) return currentArea ?? "";
     const areas = agentAreas[agentName] ?? [];
@@ -797,10 +720,6 @@ export default function OrderTable({ lockedType = null }) {
     }));
   }
 
-  // Fails loudly if multiple inventory rows match the same product name +
-  // warehouse (the schema has no unique constraint on that pair), instead of
-  // silently attaching the order to the wrong physical row.
-  // Offline, it reads from the cached inventory id list instead.
   async function resolveInventoryId(productName, warehouse) {
     let data;
     if (isOnline()) {
@@ -832,14 +751,6 @@ export default function OrderTable({ lockedType = null }) {
     return data[0].id;
   }
 
-  // Live stock check for outgoing orders. Mirrors the exact formula
-  // InventoryPage.js uses for current_bal — beg_bal plus stored + pending
-  // incoming, minus stored + pending outgoing — so "available" here always
-  // matches what the Inventory page will show. BO is tracked only and is
-  // deliberately NOT part of this formula.
-  // NOTE: this is an advisory warning (read-then-insert), not enforcement —
-  // two users ordering at the same moment can both pass it. The user can also
-  // choose to proceed past the warning by design.
   async function getAvailableStock(inventoryId, excludeTxId = null) {
     const { data: invRow, error: invErr } = await supabase
       .from(invTableName)
@@ -861,7 +772,6 @@ export default function OrderTable({ lockedType = null }) {
       .filter((r) => r.id !== excludeTxId)
       .reduce(
         (acc, r) => {
-          // Returns add stock back, like incoming.
           acc.incoming += Number(r.incoming_bal ?? 0) + Number(r.return_bal ?? 0);
           acc.outgoing += Number(r[outCol] ?? 0);
           return acc;
@@ -885,14 +795,10 @@ export default function OrderTable({ lockedType = null }) {
     );
   }
 
-  // ── ADD ───────────────────────────────────────────────────────────────────
-
   async function handleAdd() {
     if (isFinalized) { setError("⚠️ Today is already finalized. Undo finalize to add orders."); return; }
     setError(null);
 
-    // Total in pieces: (bags × pcs per bag) + loose pieces.
-    // Inventory is always stored in pieces.
     const qty = totalQty;
 
     if (!formData.warehouse) { setError("Select a warehouse."); return; }
@@ -917,7 +823,6 @@ export default function OrderTable({ lockedType = null }) {
     try {
       const inventory_id = await resolveInventoryId(formData.product_name, formData.warehouse);
 
-      // The stock check needs the server, so it only runs when online.
       if (isOutgoing && isOnline()) {
         const ok = await confirmOutgoingWithinStock(inventory_id, qty, formData.product_name);
         if (!ok) { setSaving(false); return; }
@@ -925,10 +830,6 @@ export default function OrderTable({ lockedType = null }) {
 
       const payload = {
         inventory_id,
-        // Finished Products: employee (janitor_employee column) on Incoming,
-        // agent on Load/Return/BO
-        // (+ monitoring on every tab, pahinante on Load, area on all tabs).
-        // Everything else: the usual monitoring / representative / staff trio.
         ...(isFinished
           ? {
               monitoring_employee:     showMonitoring ? formData.monitoring_employee : null,
@@ -938,8 +839,6 @@ export default function OrderTable({ lockedType = null }) {
               janitor_employee:        showJanitor ? formData.janitor_employee : null,
               pahinante_employee:      showPahinante ? (formData.pahinante_employee || null) : null,
               area:                    showArea ? (formData.area.trim() || null) : null,
-              // Audit trail for bag entry (inventory itself is stored in pieces).
-              // Loose pieces = quantity − bag_qty × pcs_per_bag.
               bag_qty:                 usingBags ? bagsEntered : null,
               pcs_per_bag:             usingBags ? pcsPerBag : null,
             }
@@ -963,18 +862,15 @@ export default function OrderTable({ lockedType = null }) {
       if (isOnline()) {
         const { error: insertError } = await supabase.from(txTableName).insert([payload]);
         if (insertError) throw insertError;
-        resetForm();
+        clearProductAndQty();
         await fetchRows();
         showSuccess("Order added.");
       } else {
-        // Offline: queue it in the outbox. It syncs in order when we reconnect.
-        // The queued order gets a client-generated id so it has a stable
-        // identity for rendering, dedupe after sync, and deletion.
         await enqueueOp({
           tab: productType,
           txLogs: [{ ...payload, id: newId(), created_at: new Date().toISOString() }],
         });
-        resetForm();
+        clearProductAndQty();
         await fetchRows();
         showSuccess("Saved offline — will sync when you're back online.");
       }
@@ -984,11 +880,6 @@ export default function OrderTable({ lockedType = null }) {
       setSaving(false);
     }
   }
-
-  // ── EDIT ──────────────────────────────────────────────────────────────────
-  // Edited quantities are always in pieces (bags + pieces entry only applies when adding).
-  // If the quantity of a Finished Products order is changed, its bag breakdown
-  // (bag_qty / pcs_per_bag) is cleared so it can't go out of sync with the total.
 
   async function handleEditSave(id) {
     if (isFinalized) { setError("⚠️ Today is already finalized. Undo finalize to edit orders."); return; }
@@ -1003,8 +894,6 @@ export default function OrderTable({ lockedType = null }) {
       const newOutgoingQty = Number(editData[outCol] ?? 0);
 
       if (newOutgoingQty > 0) {
-        // Exclude this row's own current pending amount from the
-        // availability calc — otherwise it would double-count itself.
         const ok = await confirmOutgoingWithinStock(newInventoryId, newOutgoingQty, editData.product_name, id);
         if (!ok) { setSaving(false); return; }
       }
@@ -1057,14 +946,10 @@ export default function OrderTable({ lockedType = null }) {
     }
   }
 
-  // ── DELETE (soft) ─────────────────────────────────────────────────────────
-
   async function confirmDelete() {
     const id = deleteTarget;
     const target = rows.find((r) => r.id === id);
 
-    // Orders still waiting in the outbox were never sent to the server,
-    // so deleting one just removes it from the local queue.
     if (target?._queued) {
       setDeleteTarget(null);
       setError(null);
@@ -1107,8 +992,6 @@ export default function OrderTable({ lockedType = null }) {
     .filter((r) => r.product_name?.toLowerCase().includes(search.trim().toLowerCase()))
     .filter((r) => tableWarehouseFilter.length === 0 || tableWarehouseFilter.includes(r.warehouse));
 
-  // ── Render ────────────────────────────────────────────────────────────────
-
   return (
     <div className="px-6 py-5 bg-gray-50 min-h-screen">
 
@@ -1145,7 +1028,6 @@ export default function OrderTable({ lockedType = null }) {
         </div>
       )}
 
-      {/* Controls */}
       <div className="flex flex-wrap items-center gap-2 mb-5 p-3 bg-white border border-gray-200 rounded-lg shadow-sm">
         {!lockedType && (
           <>
@@ -1197,7 +1079,6 @@ export default function OrderTable({ lockedType = null }) {
         <div className="mb-4 rounded-md border border-green-200 bg-green-50 px-4 py-2.5 text-sm text-green-700">{successMsg}</div>
       )}
 
-      {/* Add form */}
       <div className={`bg-white border border-gray-200 rounded-lg shadow-sm p-4 mb-5 transition-opacity ${isFinalized ? "opacity-60" : ""}`}>
         <h2 className="text-sm font-semibold text-black mb-4">
           Add {stockLabel} Order
@@ -1284,7 +1165,6 @@ export default function OrderTable({ lockedType = null }) {
             onChange={(v) => setFormData((p) => ({ ...p, product_name: v, bags: "" }))}
           />
 
-          {/* Quantity — separate Bags + Pieces inputs when the product has a conversion value */}
           <div className={`flex flex-col gap-1 ${canUseBags ? "col-span-2" : ""}`}>
             <label className="text-xs font-medium uppercase tracking-wide text-black">
               {qtyLabel}{canUseBags ? " (bags + pieces)" : ""}
@@ -1331,7 +1211,6 @@ export default function OrderTable({ lockedType = null }) {
         </div>
       </div>
 
-      {/* Table */}
       <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
         <div className="flex flex-wrap items-center gap-3 p-3 border-b border-gray-200 bg-gray-50">
           <input type="text" value={search} onChange={(e) => setSearch(e.target.value)}

@@ -12,15 +12,27 @@ const RAW_SELECT = "id, inventory_id, monitoring_employee, representative_employ
 // (the old select asked for `outgoing_bal`, which that table no longer has).
 // `load_bal` is copied into `outgoing_bal` right after fetching so the rest of
 // this page works unchanged — see normalizeFinished() below.
-const FIN_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, agent_employee, product_name, warehouse, incoming_bal, load_bal, return_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
+const FIN_SELECT = "id, inventory_id, monitoring_employee, representative_employee, staff_employee, agent_employee, janitor_employee, pahinante_employee, product_name, warehouse, incoming_bal, load_bal, return_bal, actual_bal, loss, created_at, created_by, finalized_at, removed_at, removed_reason, transaction_source, transaction_type";
 
 // packaging_transaction_log has the same columns as raw_materials_transaction_log
 // (including supplier_name and receipt_number), so it reuses RAW_SELECT.
+// `hasAgent`: only Finished Products have `agent_employee`.
 const TX_CONFIG = {
-  raw: { table: "raw_materials_transaction_log", select: RAW_SELECT, hasSupplier: true, hasReceipt: true, label: "Raw Materials", inv: "raw_materials_inventory", hist: "raw_materials_inventory_history" },
-  finished: { table: "finished_products_transaction_log", select: FIN_SELECT, hasSupplier: false, hasReceipt: false, label: "Finished Products", inv: "finished_products_inventory", hist: "finished_products_inventory_history" },
-  packaging: { table: "packaging_transaction_log", select: RAW_SELECT, hasSupplier: true, hasReceipt: true, label: "Packaging", inv: "packaging_inventory", hist: "packaging_inventory_history" },
+  raw: { table: "raw_materials_transaction_log", select: RAW_SELECT, hasSupplier: true, hasReceipt: true, hasAgent: false, people: ["monitoring", "representative", "staff"], label: "Raw Materials", inv: "raw_materials_inventory", hist: "raw_materials_inventory_history" },
+  finished: { table: "finished_products_transaction_log", select: FIN_SELECT, hasSupplier: false, hasReceipt: false, hasAgent: true, people: ["monitoring", "employee", "agent", "pahinante"], label: "Finished Products", inv: "finished_products_inventory", hist: "finished_products_inventory_history" },
+  packaging: { table: "packaging_transaction_log", select: RAW_SELECT, hasSupplier: true, hasReceipt: true, hasAgent: false, people: ["monitoring", "representative", "staff"], label: "Packaging", inv: "packaging_inventory", hist: "packaging_inventory_history" },
 };
+
+const PERSON = {
+  monitoring:     { key: "monitoring_employee",     label: "Monitoring",     avatar: "bg-blue-100 text-blue-700" },
+  representative: { key: "representative_employee", label: "Representative", avatar: "bg-amber-100 text-amber-700" },
+  staff:          { key: "staff_employee",          label: "Staff",          avatar: "bg-teal-100 text-teal-700" },
+  employee:       { key: "janitor_employee",        label: "Employee",       avatar: "bg-emerald-100 text-emerald-700" },
+  agent:          { key: "agent_employee",          label: "Agent",          avatar: "bg-indigo-100 text-indigo-700" },
+  pahinante:      { key: "pahinante_employee",      label: "Pahinante",      avatar: "bg-pink-100 text-pink-700" },
+};
+
+const TH = "text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500";
 
 function normalizeFinished(rows) {
   return rows.map((r) => ({ ...r, outgoing_bal: r.load_bal ?? 0 }));
@@ -79,22 +91,24 @@ function downloadCSV(filename, headers, rows) {
   a.href = url; a.download = filename; a.click();
   URL.revokeObjectURL(url);
 }
-function exportTxCSV(rows, productType, hasSupplier, hasReceipt) {
+function exportTxCSV(rows, productType, cfg) {
   const headers = [
-    "Created At", "Finalized At", "Product", "Warehouse",
+    "Created At",
+    ...cfg.people.map((p) => PERSON[p].label),
+    "Finalized At", "Product", "Warehouse",
     "Type", "Source", "Status",
     "Incoming", "Outgoing",
     "Balance Before", "Balance After",
     "Actual", "S/O",
-    "Monitoring", "Representative", "Staff",
-    ...(hasSupplier ? ["Supplier"] : []),
-    ...(hasReceipt ? ["Receipt No."] : []),
+    ...(cfg.hasSupplier ? ["Supplier"] : []),
+    ...(cfg.hasReceipt ? ["Receipt No."] : []),
     "Account Responsible",
   ];
   const data = rows.map((r) => {
     const status = getTxStatus(r);
     return [
       fmtDateTimeCSV(r.created_at),
+      ...cfg.people.map((p) => r[PERSON[p].key] ?? ""),
       fmtDateTimeCSV(r.finalized_at),
       r.product_name,
       r.warehouse ?? "",
@@ -104,9 +118,8 @@ function exportTxCSV(rows, productType, hasSupplier, hasReceipt) {
       (r.incoming_bal ?? 0) + (r.return_bal ?? 0) || "", r.outgoing_bal ?? "",
       r.balance_before, r.balance_after,
       r.actual_bal ?? "", r.loss ?? "",
-      r.monitoring_employee ?? "", r.representative_employee ?? "", r.staff_employee ?? "",
-      ...(hasSupplier ? [r.supplier_name ?? ""] : []),
-      ...(hasReceipt ? [r.receipt_number ?? ""] : []),
+      ...(cfg.hasSupplier ? [r.supplier_name ?? ""] : []),
+      ...(cfg.hasReceipt ? [r.receipt_number ?? ""] : []),
       r.responsible_email ?? "",
     ];
   });
@@ -118,7 +131,7 @@ function col(value, width, align = "left") {
   const s = String(value ?? "").slice(0, width);
   return align === "right" ? s.padStart(width) : s.padEnd(width);
 }
-function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, rows, hasSupplier, hasReceipt }) {
+function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, employeeFilter, agentFilter, rows, hasSupplier, hasReceipt }) {
   const W = 150;
   const divider = "-".repeat(W);
   const title = `TRANSACTION LOG — ${productType.toUpperCase()}`;
@@ -131,6 +144,8 @@ function buildDotMatrixHTML({ productType, dateFrom, dateTo, selectedDate, rows,
   const lines = [];
   lines.push(title.padStart(Math.floor((W + title.length) / 2)));
   lines.push(filter);
+  if (employeeFilter) lines.push(`Employee: ${employeeFilter}`);
+  if (agentFilter) lines.push(`Agent: ${agentFilter}`);
   lines.push("");
   lines.push(divider);
   lines.push(
@@ -202,6 +217,95 @@ function IconButton({ onClick, title, children, disabled = false }) {
   );
 }
 
+// Dropdown with a search box inside. Click outside or press Esc to close,
+// Enter to pick the first match.
+function SearchableSelect({ value, onChange, options, placeholder, searchPlaceholder = "Search…" }) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const wrapRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    function onDown(e) {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+    }
+    function onKey(e) {
+      if (e.key === "Escape") setOpen(false);
+    }
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const matches = options.filter((o) => o.toLowerCase().includes(q.trim().toLowerCase()));
+
+  function pick(v) {
+    onChange(v);
+    setOpen(false);
+    setQ("");
+  }
+
+  return (
+    <div className="relative" ref={wrapRef}>
+      <button
+        type="button"
+        onClick={() => { setOpen((o) => !o); setQ(""); }}
+        className="flex items-center justify-between gap-2 min-w-[160px] border border-gray-300 rounded-md px-2 py-1.5 text-sm text-black bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+      >
+        <span className={value ? "" : "text-gray-500"}>{value || placeholder}</span>
+        <span className="text-xs text-gray-400">▾</span>
+      </button>
+
+      {open && (
+        <div className="absolute z-30 mt-1 w-64 bg-white border border-gray-200 rounded-md shadow-lg">
+          <div className="p-2 border-b border-gray-100">
+            <input
+              autoFocus
+              type="text"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && matches.length > 0) { e.preventDefault(); pick(matches[0]); }
+              }}
+              placeholder={searchPlaceholder}
+              className="w-full border border-gray-200 rounded-md px-2 py-1.5 text-sm text-black focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+          <ul className="max-h-60 overflow-y-auto py-1">
+            <li>
+              <button
+                type="button"
+                onClick={() => pick("")}
+                className={`w-full text-left px-3 py-1.5 text-sm hover:bg-gray-50 ${!value ? "font-semibold text-blue-600" : "text-gray-600"}`}
+              >
+                {placeholder}
+              </button>
+            </li>
+            {matches.length === 0 ? (
+              <li className="px-3 py-2 text-sm text-gray-400">No matches</li>
+            ) : (
+              matches.map((o) => (
+                <li key={o}>
+                  <button
+                    type="button"
+                    onClick={() => pick(o)}
+                    className={`w-full text-left px-3 py-1.5 text-sm hover:bg-gray-50 ${o === value ? "font-semibold text-blue-600" : "text-gray-800"}`}
+                  >
+                    {o}
+                  </button>
+                </li>
+              ))
+            )}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // `lockedType` pins the page to one product type and hides the type switcher
 // (used when this page is embedded as a tab, e.g. in Deliveries).
 export default function TransactionLogsTable({ lockedType = null }) {
@@ -215,6 +319,8 @@ export default function TransactionLogsTable({ lockedType = null }) {
   const [selectedDate, setSelectedDate] = useState("");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [employeeFilter, setEmployeeFilter] = useState("");
+  const [agentFilter, setAgentFilter] = useState("");
 
   // ── pagination ────────────────────────────────────────────────────────────
   const [page, setPage] = useState(1);
@@ -248,6 +354,28 @@ export default function TransactionLogsTable({ lockedType = null }) {
   });
 
   const cfg = TX_CONFIG[productType] ?? TX_CONFIG.finished;
+
+  // ── Filter dropdown options (built from the loaded logs) ──────────────────
+  const employeeRoles = cfg.people.filter((p) => p !== "agent");
+
+  const employeeOptions = useMemo(() => {
+    const set = new Set();
+    logs.forEach((r) => {
+      employeeRoles.forEach((p) => {
+        const n = r[PERSON[p].key];
+        if (n && n.trim()) set.add(n.trim());
+      });
+    });
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [logs, cfg]);
+
+  const agentOptions = useMemo(() => {
+    const set = new Set();
+    logs.forEach((r) => {
+      if (r.agent_employee && r.agent_employee.trim()) set.add(r.agent_employee.trim());
+    });
+    return [...set].sort((a, b) => a.localeCompare(b));
+  }, [logs]);
 
   const fetchLogs = useCallback(async () => {
     setLoading(true);
@@ -362,6 +490,8 @@ export default function TransactionLogsTable({ lockedType = null }) {
     setSelectedDate("");
     setDateFrom("");
     setDateTo("");
+    setEmployeeFilter("");
+    setAgentFilter("");
     setPage(1);
   }, [fetchLogs]);
 
@@ -418,6 +548,15 @@ export default function TransactionLogsTable({ lockedType = null }) {
     } else if (selectedDate) {
       if (rowDate !== selectedDate) return false;
     }
+
+    // Employee filter: matches any non-agent person column for this product type.
+    if (employeeFilter) {
+      const names = employeeRoles.map((p) => (r[PERSON[p].key] ?? "").trim());
+      if (!names.includes(employeeFilter)) return false;
+    }
+    // Agent filter (Finished Products only).
+    if (agentFilter && (r.agent_employee ?? "").trim() !== agentFilter) return false;
+
     const q = search.trim().toLowerCase();
     if (!q) return true;
     const { date, time } = formatDateTime(r.created_at);
@@ -430,10 +569,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
     return [
       r.product_name,
       r.warehouse ?? null,
-      r.monitoring_employee,
-      r.representative_employee,
-      r.staff_employee ?? null,
-      r.agent_employee ?? null,
+      ...cfg.people.map((p) => r[PERSON[p].key] ?? null),
       r.supplier_name ?? null,
       r.receipt_number ?? null,
       r.responsible_email ?? null,
@@ -454,12 +590,13 @@ export default function TransactionLogsTable({ lockedType = null }) {
   });
 
   // ── pagination slice ─────────────────────────────────────────────────────
-  useEffect(() => { setPage(1); }, [search, selectedDate, dateFrom, dateTo, productType]);
+  useEffect(() => { setPage(1); }, [search, selectedDate, dateFrom, dateTo, productType, employeeFilter, agentFilter]);
   const totalPages = Math.max(1, Math.ceil(filteredLogs.length / PAGE));
   const pageSlice = filteredLogs.slice((page - 1) * PAGE, page * PAGE);
 
   const printOpts = () => ({
     productType, dateFrom, dateTo, selectedDate,
+    employeeFilter, agentFilter,
     rows: filteredLogs,
     hasSupplier: cfg.hasSupplier,
     hasReceipt: cfg.hasReceipt,
@@ -477,7 +614,7 @@ export default function TransactionLogsTable({ lockedType = null }) {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <IconButton
-            onClick={() => exportTxCSV(filteredLogs, productType, cfg.hasSupplier, cfg.hasReceipt)}
+            onClick={() => exportTxCSV(filteredLogs, productType, cfg)}
             title="Export transaction log as CSV"
             disabled={filteredLogs.length === 0}
           >
@@ -579,6 +716,42 @@ export default function TransactionLogsTable({ lockedType = null }) {
             Showing: {selectedDate}
           </span>
         )}
+
+        <div className="w-px h-6 bg-gray-200 mx-0.5" />
+
+        {/* Employee / Agent filters */}
+        <div className="flex items-center gap-2 flex-wrap">
+          <label className="text-xs text-gray-600 font-semibold">Employee</label>
+          <SearchableSelect
+            value={employeeFilter}
+            onChange={setEmployeeFilter}
+            options={employeeOptions}
+            placeholder="All employees"
+            searchPlaceholder="Search employee…"
+          />
+
+          {cfg.hasAgent && (
+            <>
+              <label className="text-xs text-gray-600 font-semibold">Agent</label>
+              <SearchableSelect
+                value={agentFilter}
+                onChange={setAgentFilter}
+                options={agentOptions}
+                placeholder="All agents"
+                searchPlaceholder="Search agent…"
+              />
+            </>
+          )}
+
+          {(employeeFilter || agentFilter) && (
+            <button
+              onClick={() => { setEmployeeFilter(""); setAgentFilter(""); }}
+              className="px-3 py-1.5 rounded-md bg-white border border-gray-200 text-black hover:bg-gray-50 text-sm transition-colors"
+            >
+              Clear
+            </button>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -644,23 +817,21 @@ export default function TransactionLogsTable({ lockedType = null }) {
             <table className="w-full text-sm min-w-[2000px]">
               <thead>
                 <tr className="bg-gray-50 border-b border-gray-200">
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Source</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Type</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Warehouse</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Product</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Qty Changed</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Balance Before</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Balance After</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Actual Count</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">S/O</th>
-                  {cfg.hasSupplier && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Supplier</th>}
-                  {cfg.hasReceipt && <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Receipt No.</th>}
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Monitoring</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Representative</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Staff</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Account Responsible</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Date & Time</th>
-                  <th className="text-left px-4 py-2.5 text-xs font-medium uppercase tracking-wide text-gray-500">Status</th>
+                  <th className={TH}>Date & Time</th>
+                  {cfg.people.map((p) => <th key={p} className={TH}>{PERSON[p].label}</th>)}
+                  <th className={TH}>Source</th>
+                  <th className={TH}>Type</th>
+                  <th className={TH}>Warehouse</th>
+                  <th className={TH}>Product</th>
+                  <th className={TH}>Qty Changed</th>
+                  <th className={TH}>Balance Before</th>
+                  <th className={TH}>Balance After</th>
+                  <th className={TH}>Actual Count</th>
+                  <th className={TH}>S/O</th>
+                  {cfg.hasSupplier && <th className={TH}>Supplier</th>}
+                  {cfg.hasReceipt && <th className={TH}>Receipt No.</th>}
+                  <th className={TH}>Account Responsible</th>
+                  <th className={TH}>Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
@@ -686,6 +857,34 @@ export default function TransactionLogsTable({ lockedType = null }) {
 
                   return (
                     <tr key={row.id} className={`hover:bg-gray-50 transition-colors ${rowBg}`}>
+
+                      {/* Date & time */}
+                      <td className="px-4 py-3">
+                        <div className={`flex flex-col ${isRemoved ? "opacity-50" : ""}`}>
+                          <span className="text-xs font-semibold text-gray-700">{date}</span>
+                          <span className="text-xs text-gray-400">{time}</span>
+                        </div>
+                      </td>
+
+                      {/* People (names first) */}
+                      {cfg.people.map((p) => {
+                        const def = PERSON[p];
+                        const name = row[def.key];
+                        return (
+                          <td key={p} className="px-4 py-3">
+                            {name ? (
+                              <div className={`flex items-center gap-1.5 ${isRemoved ? "opacity-50 line-through" : ""}`}>
+                                <span className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold ${def.avatar}`}>
+                                  {name[0].toUpperCase()}
+                                </span>
+                                <span className="text-gray-700 whitespace-nowrap">{name}</span>
+                              </div>
+                            ) : (
+                              <span className="text-gray-300">—</span>
+                            )}
+                          </td>
+                        );
+                      })}
 
                       {/* Source */}
                       <td className="px-4 py-3">
@@ -820,57 +1019,11 @@ export default function TransactionLogsTable({ lockedType = null }) {
                         </td>
                       )}
 
-                      {/* Monitoring */}
-                      <td className="px-4 py-3">
-                        <div className={`flex items-center gap-1.5 ${isRemoved ? "opacity-50 line-through" : ""}`}>
-                          <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-blue-100 text-xs font-bold text-blue-700">
-                            {row.monitoring_employee?.[0]?.toUpperCase() ?? "?"}
-                          </span>
-                          <span className="text-gray-700">{row.monitoring_employee}</span>
-                        </div>
-                      </td>
-
-                      {/* Representative */}
-                      <td className="px-4 py-3">
-                        {row.representative_employee ? (
-                          <div className={`flex items-center gap-1.5 ${isRemoved ? "opacity-50 line-through" : ""}`}>
-                            <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-amber-100 text-xs font-bold text-amber-700">
-                              {row.representative_employee[0].toUpperCase()}
-                            </span>
-                            <span className="text-gray-700">{row.representative_employee}</span>
-                          </div>
-                        ) : (
-                          <span className="text-gray-300">—</span>
-                        )}
-                      </td>
-
-                      {/* Staff */}
-                      <td className="px-4 py-3">
-                        {row.staff_employee ? (
-                          <div className={`flex items-center gap-1.5 ${isRemoved ? "opacity-50 line-through" : ""}`}>
-                            <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-teal-100 text-xs font-bold text-teal-700">
-                              {row.staff_employee[0].toUpperCase()}
-                            </span>
-                            <span className="text-gray-700">{row.staff_employee}</span>
-                          </div>
-                        ) : (
-                          <span className="text-gray-300">—</span>
-                        )}
-                      </td>
-
                       {/* Account responsible */}
                       <td className="px-4 py-3">
                         {row.responsible_email
                           ? <span className={`text-xs text-gray-600 font-mono ${isRemoved ? "opacity-50 line-through" : ""}`}>{row.responsible_email}</span>
                           : <span className="text-gray-300">—</span>}
-                      </td>
-
-                      {/* Date & time */}
-                      <td className="px-4 py-3">
-                        <div className={`flex flex-col ${isRemoved ? "opacity-50" : ""}`}>
-                          <span className="text-xs font-semibold text-gray-700">{date}</span>
-                          <span className="text-xs text-gray-400">{time}</span>
-                        </div>
                       </td>
 
                       {/* Status — 6-state badge (matches records/page.js) */}

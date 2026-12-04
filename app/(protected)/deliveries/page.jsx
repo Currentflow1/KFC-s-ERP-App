@@ -12,22 +12,53 @@ import InventoryPage from "../inventory/page";
 // ─────────────────────────────────────────────────────────────────────────────
 // Deliveries  (view-only)
 //
-//   Loading Slips – one row per agent for the week. Click a row to open that
-//                   agent's weekly loading sheet (Product × Mon–Sun, with the
-//                   area under each date) — same layout as the loading .xls.
-//                   The Area row is included when printing.
-//   Weekly Total  – everything across agents (the TOTAL sheet)
+//   Loading Slips  – Load and Return as ONE combined value (net = load − return),
+//                    one row per agent.
+//   Incoming Slips – Incoming only, one row per employee.
+//   Returns Slips  – Returns only, one row per agent.
+//   BO Slips       – Bad orders only, one row per agent.
+//   Each slip opens as a weekly sheet (Product × Mon–Sun, with the area under
+//   each date) — same layout as the loading .xls. The Area row is printed too.
+//   Weekly Total   – net load across agents (the TOTAL sheet)
 //   Order Table / Transaction Logs / Inventory – the Finished Products tabs
 //
-// DATA SOURCE: Finished Products "Load" orders from the Order Table
-// (finished_products_transaction_log: agent_employee, area, product_name,
-// load_bal, created_at). Removed / deleted orders are excluded. Each order
-// counts on the business day (Asia/Manila) it was created.
+// DATA SOURCE: finished_products_transaction_log (agent_employee,
+// janitor_employee [the Incoming "Employee"], area, product_name, load_bal,
+// return_bal, incoming_bal, bo_bal, created_at). Removed / deleted orders are
+// excluded. Each order counts on the business day (Asia/Manila) it was created.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const BUSINESS_TZ = "Asia/Manila";
 const DAY_LABELS  = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const MONTHS      = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// One entry per slip tab. `who` is the column that names the person on the slip.
+const SLIP_KINDS = {
+  slips: {
+    title: "Loading slip", who: "agent_employee", whoLabel: "Agent",
+    totalLabel: "Net load (pcs)", noun: "Load or Return", source: "Load / Return",
+    qty: (r) => num(r.load_bal) - num(r.return_bal),
+    hint: "Quantities are Load minus Returns.",
+  },
+  incoming: {
+    title: "Incoming slip", who: "janitor_employee", whoLabel: "Employee",
+    totalLabel: "Incoming (pcs)", noun: "Incoming", source: "Incoming",
+    qty: (r) => num(r.incoming_bal),
+    hint: "",
+  },
+  returns: {
+    title: "Returns slip", who: "agent_employee", whoLabel: "Agent",
+    totalLabel: "Returns (pcs)", noun: "Return", source: "Return",
+    qty: (r) => num(r.return_bal),
+    hint: "",
+  },
+  bo: {
+    title: "BO slip", who: "agent_employee", whoLabel: "Agent",
+    totalLabel: "BO (pcs)", noun: "BO", source: "BO",
+    qty: (r) => num(r.bo_bal),
+    hint: "",
+  },
+};
 
 // ── Small helpers ────────────────────────────────────────────────────────────
 
@@ -58,6 +89,29 @@ function fmtDM(ymd) {
 function num(v) { const n = Number(v); return Number.isFinite(n) ? n : 0; }
 function fmt(n) { return Number(n).toLocaleString(); }
 function sum(a) { return a.reduce((x, y) => x + y, 0); }
+
+// Group the week's rows by person for one slip kind.
+// out[name] = { products: { [product]: number[7] }, areas: string[][7], dayTot: number[7] }
+function aggregate(rows, kind, weekDates) {
+  const out = {};
+  for (const r of rows) {
+    const q = kind.qty(r);
+    if (q === 0) continue;
+    const i = weekDates.indexOf(bizDate(r.created_at));
+    if (i < 0) continue;
+    const name = r[kind.who] || `(No ${kind.whoLabel.toLowerCase()})`;
+    const a = (out[name] ??= {
+      products: {},
+      areas: Array.from({ length: 7 }, () => []),
+      dayTot: Array(7).fill(0),
+    });
+    (a.products[r.product_name] ??= Array(7).fill(0))[i] += q;
+    a.dayTot[i] += q;
+    const area = String(r.area ?? "").trim();
+    if (area && !a.areas[i].some((x) => x.toLowerCase() === area.toLowerCase())) a.areas[i].push(area);
+  }
+  return out;
+}
 
 // ── Sorting ──────────────────────────────────────────────────────────────────
 
@@ -101,7 +155,7 @@ function SortTh({ label, k, sort, onSort, right = false, children }) {
 function escHtml(v) {
   return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
-function printSlip({ agent, slip, productNames, weekDates, weekStart, weekLabel }) {
+function printSlip({ title, agent, slip, productNames, weekDates, weekStart, weekLabel }) {
   const days = weekDates.map((d, i) => ({ label: DAY_LABELS[i], date: fmtDM(d) }));
   const th = (t, extra = "") => `<th ${extra}>${escHtml(t)}</th>`;
   const rows = productNames.map((p, idx) => {
@@ -110,7 +164,7 @@ function printSlip({ agent, slip, productNames, weekDates, weekStart, weekLabel 
       weekDates.map((_, i) => `<td class="q">${q?.[i] ? fmt(q[i]) : ""}</td>`).join("") + `</tr>`;
   }).join("");
   const html = `<!DOCTYPE html>
-<html><head><meta charset="utf-8" /><title>Loading slip — ${escHtml(agent)}</title>
+<html><head><meta charset="utf-8" /><title>${escHtml(title)} — ${escHtml(agent)}</title>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; }
   @page { size: A4 portrait; margin: 0; }
@@ -129,7 +183,7 @@ function printSlip({ agent, slip, productNames, weekDates, weekStart, weekLabel 
   tfoot td { font-weight:600; background:#f3f3f3; border-top:2px solid #444; }
 </style></head>
 <body>
-<h1>Loading slip — ${escHtml(agent)} · ${escHtml(weekLabel)}</h1>
+<h1>${escHtml(title)} — ${escHtml(agent)} · ${escHtml(weekLabel)}</h1>
 <table>
   <colgroup><col class="cn"><col class="cp">${weekDates.map(() => '<col class="cd">').join("")}</colgroup>
   <thead>
@@ -154,8 +208,12 @@ function printSlip({ agent, slip, productNames, weekDates, weekStart, weekLabel 
 // with their own outer padding / background removed.
 const EMBED_CLS = "[&>div]:!min-h-0 [&>div]:!px-0 [&>div]:!py-0 [&>div]:!bg-transparent";
 
+// Returns and BO sit right beside Incoming.
 const TABS = [
   { id: "slips",     label: "Loading Slips",     group: "delivery" },
+  { id: "incoming",  label: "Incoming Slips",    group: "delivery" },
+  { id: "returns",   label: "Returns Slips",     group: "delivery" },
+  { id: "bo",        label: "BO Slips",          group: "delivery" },
   { id: "totals",    label: "Weekly Total",      group: "delivery" },
   { id: "orders",    label: "Order Table",       group: "finished" },
   { id: "logs",      label: "Transaction Logs",  group: "finished" },
@@ -172,7 +230,7 @@ export default function Deliveries() {
   const weekDates = useMemo(() => Array.from({ length: 7 }, (_, i) => addDays(weekStart, i)), [weekStart]);
 
   const [products, setProducts] = useState([]);   // active finished product names (for the sheet rows)
-  const [loads, setLoads]       = useState([]);   // Finished Load orders for the week
+  const [rows, setRows]         = useState([]);   // Finished Load / Return / Incoming / BO orders for the week
   const [loading, setLoading]   = useState(false);
   const [error, setError]       = useState(null);
 
@@ -181,8 +239,10 @@ export default function Deliveries() {
   const [prodSort, setProdSort]   = useState({ key: "product", dir: "asc" });
   const [agentSort, setAgentSort] = useState({ key: "agent", dir: "asc" });
 
-  // the agent whose loading sheet is open
+  // the person whose slip is open
   const [slipAgent, setSlipAgent] = useState(null);
+
+  const slipKind = SLIP_KINDS[view] ?? null;
 
   // ── Loading ───────────────────────────────────────────────────────────────
 
@@ -208,8 +268,8 @@ export default function Deliveries() {
       while (true) {
         const { data, error: e } = await supabase
           .from("finished_products_transaction_log")
-          .select("id, agent_employee, area, product_name, warehouse, load_bal, created_at")
-          .gt("load_bal", 0)
+          .select("id, agent_employee, janitor_employee, area, product_name, warehouse, load_bal, return_bal, incoming_bal, bo_bal, created_at")
+          .or("load_bal.gt.0,return_bal.gt.0,incoming_bal.gt.0,bo_bal.gt.0")
           .is("removed_at", null)
           .gte("created_at", start)
           .lt("created_at", end)
@@ -220,7 +280,7 @@ export default function Deliveries() {
         if (!data || data.length < PAGE_SIZE) break;
         from += PAGE_SIZE;
       }
-      setLoads(all);
+      setRows(all);
     } catch (e) {
       setError(e.message);
     } finally {
@@ -234,33 +294,19 @@ export default function Deliveries() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [weekStart]);
 
-  // ── Aggregate Load orders by agent ────────────────────────────────────────
-  // byAgent[name] = { products: { [product]: number[7] }, areas: string[][7], dayTot: number[7] }
+  useEffect(() => { setSlipAgent(null); }, [view]);
 
-  const byAgent = useMemo(() => {
-    const out = {};
-    for (const r of loads) {
-      const i = weekDates.indexOf(bizDate(r.created_at));
-      if (i < 0) continue;
-      const name = r.agent_employee || "(No agent)";
-      const a = (out[name] ??= {
-        products: {},
-        areas: Array.from({ length: 7 }, () => []),
-        dayTot: Array(7).fill(0),
-      });
-      const q = num(r.load_bal);
-      (a.products[r.product_name] ??= Array(7).fill(0))[i] += q;
-      a.dayTot[i] += q;
-      const area = String(r.area ?? "").trim();
-      if (area && !a.areas[i].some((x) => x.toLowerCase() === area.toLowerCase())) a.areas[i].push(area);
-    }
-    return out;
-  }, [loads, weekDates]);
+  // ── Aggregates ────────────────────────────────────────────────────────────
+  // byAgent: net load by agent (feeds Weekly Total).
+  // bySlip:  whichever slip tab is open.
 
-  // ── Loading Slips list (one row per agent) ───────────────────────────────
+  const byAgent = useMemo(() => aggregate(rows, SLIP_KINDS.slips, weekDates), [rows, weekDates]);
+  const bySlip  = useMemo(() => (slipKind ? aggregate(rows, slipKind, weekDates) : {}), [rows, slipKind, weekDates]);
+
+  // ── Slips list (one row per person) ──────────────────────────────────────
 
   const slipList = useMemo(() => {
-    return Object.entries(byAgent).map(([name, a]) => {
+    return Object.entries(bySlip).map(([name, a]) => {
       const allAreas = [];
       for (const x of a.areas.flat()) {
         if (!allAreas.some((y) => y.toLowerCase() === x.toLowerCase())) allAreas.push(x);
@@ -268,13 +314,12 @@ export default function Deliveries() {
       return {
         agent: name,
         areas: allAreas.join(", "),
-        days: a.dayTot.filter((t) => t > 0).length,
+        days: a.dayTot.filter((t) => t !== 0).length,
         total: sum(a.dayTot),
       };
     });
-  }, [byAgent]);
+  }, [bySlip]);
 
-  // Sort by the chosen column; ties fall back to agent.
   const slipListSorted = useMemo(() => {
     const m = listSort.dir === "asc" ? 1 : -1;
     return [...slipList].sort(
@@ -282,9 +327,9 @@ export default function Deliveries() {
     );
   }, [slipList, listSort]);
 
-  // ── The open loading sheet ────────────────────────────────────────────────
+  // ── The open slip sheet ───────────────────────────────────────────────────
 
-  const slip = slipAgent ? byAgent[slipAgent] ?? null : null;
+  const slip = slipAgent ? bySlip[slipAgent] ?? null : null;
 
   const sheetProducts = useMemo(() => {
     if (!slip) return [];
@@ -332,8 +377,10 @@ export default function Deliveries() {
 
   const weekLabel  = `${fmtShort(weekStart)} – ${fmtShort(addDays(weekStart, 6))}, ${weekStart.slice(0, 4)}`;
   const thisMonday = mondayOf(todayBiz());
-  const isDeliveryView = view === "slips" || view === "totals";
-  const emptyMsg = "No Load orders this week. Loads come from Order Table → Finished Products → Load.";
+  const isDeliveryView = !!slipKind || view === "totals";
+  const emptyMsg = slipKind
+    ? `No ${slipKind.noun} orders this week. They come from Order Table → Finished Products → ${slipKind.source}.`
+    : `No Load or Return orders this week. They come from Order Table → Finished Products → Load / Return.`;
 
   // ── Render ────────────────────────────────────────────────────────────────
 
@@ -343,7 +390,7 @@ export default function Deliveries() {
       <div className="mb-5 print:hidden">
         <h1 className="text-xl font-semibold text-black">Deliveries</h1>
         <p className="text-sm text-gray-500 mt-0.5">
-          Each agent's weekly loading slip and totals, plus the Finished Products orders, logs and inventory.
+          Weekly slips for Loading (Load minus Returns), Incoming, Returns and BO, plus the Finished Products orders, logs and inventory.
         </p>
       </div>
 
@@ -353,7 +400,7 @@ export default function Deliveries() {
 
       {/* Controls */}
       <div className="flex flex-wrap items-center gap-2 mb-5 p-3 bg-white border border-gray-200 rounded-lg shadow-sm print:hidden">
-        <div className="flex rounded-md border border-gray-200 overflow-hidden shrink-0">
+        <div className="flex flex-wrap rounded-md border border-gray-200 overflow-hidden shrink-0">
           {TABS.map((t, i) => (
             <button key={t.id} onClick={() => setView(t.id)}
               className={`px-4 py-1.5 text-sm font-medium transition-colors ${i > 0 ? "border-l border-gray-200" : ""} ${
@@ -381,22 +428,25 @@ export default function Deliveries() {
         {loading && isDeliveryView && <span className="ml-auto text-xs text-gray-500">Loading…</span>}
       </div>
 
-      {/* ── Loading Slips ───────────────────────────────────────────────── */}
-      {view === "slips" && (
+      {/* ── Slips (Loading / Incoming / Returns / BO) ───────────────────── */}
+      {slipKind && (
         <div className="space-y-5">
           <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden print:hidden">
             <div className="px-4 py-2.5 border-b border-gray-200 bg-gray-50 text-xs text-gray-500 flex justify-between">
-              <span>Click an agent to open the weekly loading sheet. Click it again to close.</span>
-              <span>{slipListSorted.length} {slipListSorted.length === 1 ? "agent" : "agents"}</span>
+              <span>
+                Click {slipKind.whoLabel === "Agent" ? "an agent" : "an employee"} to open the weekly sheet. Click it again to close.
+                {slipKind.hint ? ` ${slipKind.hint}` : ""}
+              </span>
+              <span>{slipListSorted.length} {slipListSorted.length === 1 ? slipKind.whoLabel.toLowerCase() : `${slipKind.whoLabel.toLowerCase()}s`}</span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[600px]">
                 <thead>
                   <tr className="bg-gray-50 border-b border-gray-200">
-                    <SortTh label="Agent"    k="agent"    sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Areas"    k="areas"    sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Days"     k="days"  right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
-                    <SortTh label="Total (pcs)" k="total" right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label={slipKind.whoLabel} k="agent" sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label="Areas" k="areas" sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label="Days" k="days" right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
+                    <SortTh label={slipKind.totalLabel} k="total" right sort={listSort} onSort={(k) => setListSort((s) => nextSort(s, k))} />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
@@ -420,9 +470,11 @@ export default function Deliveries() {
           {slipAgent && slip && (
             <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
               <div className="flex items-center justify-between px-4 py-2.5 border-b border-gray-200 bg-gray-50 print:hidden">
-                <span className="text-sm font-semibold text-black">Loading slip — {slipAgent}</span>
+                <span className="text-sm font-semibold text-black">{slipKind.title} — {slipAgent}</span>
                 <div className="flex items-center gap-2">
-                  <button onClick={() => printSlip({ agent: slipAgent, slip, productNames: sheetProducts, weekDates, weekStart, weekLabel })} className={btnGhost}>Print</button>
+                  <button
+                    onClick={() => printSlip({ title: slipKind.title, agent: slipAgent, slip, productNames: sheetProducts, weekDates, weekStart, weekLabel })}
+                    className={btnGhost}>Print</button>
                   <button onClick={() => setSlipAgent(null)} className={btnGhost}>Close</button>
                 </div>
               </div>
@@ -494,7 +546,7 @@ export default function Deliveries() {
         <div className="space-y-5">
           <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
             <div className="px-4 py-3 border-b border-gray-200 bg-gray-50">
-              <h2 className="text-sm font-semibold text-black">Total load by product (pieces)</h2>
+              <h2 className="text-sm font-semibold text-black">Net load by product (pieces, Load minus Returns)</h2>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[800px]">
