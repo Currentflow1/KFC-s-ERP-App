@@ -38,7 +38,8 @@ const SLIP_KINDS = {
     title: "Loading slip", who: "agent_employee", whoLabel: "Agent",
     totalLabel: "Net load (pcs)", noun: "Load or Return", source: "Load / Return",
     qty: (r) => num(r.load_bal) - num(r.return_bal),
-    hint: "Quantities are Load minus Returns.",
+    floorAtZero: true,
+    hint: "Quantities are Load minus Returns, never below 0 (extra returns show in Returns Slips).",
   },
   incoming: {
     title: "Incoming slip", who: "janitor_employee", whoLabel: "Employee",
@@ -109,6 +110,18 @@ function aggregate(rows, kind, weekDates) {
     a.dayTot[i] += q;
     const area = String(r.area ?? "").trim();
     if (area && !a.areas[i].some((x) => x.toLowerCase() === area.toLowerCase())) a.areas[i].push(area);
+  }
+  if (kind.floorAtZero) {
+    for (const [name, a] of Object.entries(out)) {
+      a.dayTot.fill(0);
+      for (const days of Object.values(a.products)) {
+        days.forEach((q, i) => {
+          days[i] = Math.max(0, q);
+          a.dayTot[i] += days[i];
+        });
+      }
+      if (sum(a.dayTot) === 0) delete out[name];
+    }
   }
   return out;
 }
