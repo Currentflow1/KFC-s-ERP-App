@@ -25,9 +25,7 @@ import InventoryCalendar from "./components/InventoryCalendar";
 import DashboardCards from "@/components/DashboardCards";
 
 // ─── Tab config ───────────────────────────────────────────────────────────
-// Single source of truth for which table each tab reads/writes. Adding a
-// new tab (e.g. "packaging") only requires a new entry here — every other
-// helper below reads from this map instead of branching on isRaw booleans.
+// Single source of truth for which table each tab reads/writes.
 //
 // outCol:    the column holding outgoing stock. Finished Products renamed it
 //            to "load_bal"; Raw + Packaging still use "outgoing_bal".
@@ -36,9 +34,9 @@ import DashboardCards from "@/components/DashboardCards";
 // BO (bad order): Finished Products also have "bo_bal". It is TRACKED ONLY —
 //            it never enters current_bal (see hasBO below).
 //
-// NOTE: "finished" stays in TAB_CONFIG (the helpers below need it) but is no
-// longer shown on this page's own tab bar — the Finished Products Inventory
-// now lives in Deliveries, which renders this page with lockedTab="finished".
+// NOTE: "finished" stays in TAB_CONFIG but is no longer shown on this page's
+// own tab bar — the Finished Products Inventory lives in Deliveries, which
+// renders this page with lockedTab="finished".
 const TAB_CONFIG = {
   raw: {
     tx: "raw_materials_transaction_log",
@@ -74,12 +72,8 @@ const TAB_CONFIG = {
     label: "Packaging",
   },
 };
-// Tabs shown on the standalone Inventory page. Raw is the priority tab — this
-// drives both the button order below and which tab loads first.
 const TAB_ORDER = ["raw", "packaging"];
 
-// Fallback used only if a row's static record is missing/unreachable —
-// mirrors the DB column default so behavior degrades gracefully.
 const DEFAULT_LOW_STOCK_VALUE = 10;
 
 function cfg(tab) { return TAB_CONFIG[tab] ?? TAB_CONFIG.finished; }
@@ -94,7 +88,13 @@ function hasReturn(tab) { return cfg(tab).hasReturn; }
 // BO (bad order) is tracked on Finished Products only. It never counts toward current_bal.
 function hasBO(tab) { return tab === "finished"; }
 
-// Column list for reading a tab's transaction rows.
+// Finished Products: nobody does a physical count on this tab every day, so an
+// item that has NO count correction today uses its current balance (ending)
+// as its actual count. That is what becomes tomorrow's beginning balance.
+// An item that WAS counted today keeps the counted value, as before.
+// To apply the same rule to Raw / Packaging, change this to `return true`.
+function rollsCurrentWhenUncounted(tab) { return tab === "finished"; }
+
 function txSelect(tab, lead = "inventory_id") {
   return [
     lead, "incoming_bal", outCol(tab),
@@ -103,7 +103,6 @@ function txSelect(tab, lead = "inventory_id") {
   ].join(", ");
 }
 
-// Sum still-pending transaction rows per inventory row.
 function sumPending(tab, txRows) {
   const oc = outCol(tab);
   const totals = {};
@@ -120,28 +119,24 @@ function sumPending(tab, txRows) {
 
 const NO_PENDING = { incoming: 0, outgoing: 0, returned: 0, bo: 0 };
 
-// Builds the display row for the table: stored balances plus any pending
-// (not-yet-finalized) transactions layered on top.
-function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById) {
+// `counted`: whether this item had a count correction today. Only matters for
+// tabs where rollsCurrentWhenUncounted() is true. History rows always pass true
+// (they already hold their stored actual).
+function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById, counted = true) {
   const oc = outCol(t);
   const withReturn = hasReturn(t);
 
   const beg_bal = Number(row.beg_bal ?? 0);
-  const actual_bal = Number(row.actual_bal ?? 0);
+  const storedActual = Number(row.actual_bal ?? 0);
   const incoming_bal = Number(row.incoming_bal ?? 0) + tx.incoming;
   const outgoing = Number(row[oc] ?? 0) + tx.outgoing;
   const returned = withReturn ? Number(row.return_bal ?? 0) + tx.returned : 0;
   // BO is tracked only — it is NOT part of current_bal below.
   const bo_bal = hasBO(t) ? Number(row.bo_bal ?? 0) + tx.bo : 0;
   const current_bal = beg_bal + incoming_bal + returned - outgoing;
-  // Loss must reflect the *live* current_bal — which already folds in
-  // pending, not-yet-finalized orders via tx.incoming/tx.outgoing/tx.returned —
-  // not the loss value stored on the row. The stored value is only
-  // ever as fresh as the last actual count or finalize, so it goes
-  // stale the moment a new pending order shifts current_bal. Recompute
-  // it here instead of trusting row.loss, so "actual - current" always
-  // matches what's actually displayed, even while pending.
-  //
+  const actual_bal =
+    rollsCurrentWhenUncounted(t) && !counted ? current_bal : storedActual;
+  // Loss is recomputed live from the displayed current_bal.
   // SIGNED convention (matches Records page + Transaction Logs):
   //   loss < 0  -> deficit / shortage  (actual < current)
   //   loss > 0  -> surplus             (actual > current)
@@ -167,6 +162,7 @@ function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById) {
     _pendingOutgoing: tx.outgoing,
     _pendingReturn: tx.returned,
     _pendingBO: tx.bo,
+    _counted: counted,
     ...(hasBO(t) ? { bo_bal } : {}),
     _discontinued: discontinuedIds.has(staticId),
     raw_material_id: row.raw_material_id ?? null,
@@ -272,7 +268,6 @@ export default function InventoryPage({ lockedTab = null }) {
   const initialTab = lockedTab ?? "raw";
   const visibleTabs = lockedTab ? [lockedTab] : TAB_ORDER;
 
-  // Raw is the default landing tab on the standalone page.
   const [tab, setTab] = useState(initialTab);
   const [date, setDate] = useState("");
 
@@ -298,6 +293,29 @@ export default function InventoryPage({ lockedTab = null }) {
   dateRef.current = date;
 
   function dateNow() { return dateRef.current; }
+
+  // ─── Count corrections made today ────────────────────────────────────────
+  // Returns the set of inventory ids that had a (non-removed) count correction
+  // since the start of today's business day. Manual count corrections are
+  // written to the tx log already finalized, so they never show up in the
+  // "pending" queries — this lookup is how we know an item was physically
+  // counted. `strict` makes failures throw (used by Finalize so it never rolls
+  // forward on a guess).
+  async function loadCountedToday(t, { strict = false } = {}) {
+    if (!rollsCurrentWhenUncounted(t)) return new Set();
+    const { data, error } = await supabase
+      .from(txTable(t))
+      .select("inventory_id")
+      .eq("transaction_type", "count_correction")
+      .is("removed_at", null)
+      .gte("created_at", `${todayLocal()}T00:00:00+08:00`);
+    if (error) {
+      if (strict) throw error;
+      console.error("[loadCountedToday] error:", error.message);
+      return new Set();
+    }
+    return new Set((data || []).map((r) => r.inventory_id));
+  }
 
   // ─── Load warehouses ──────────────────────────────────────────────────────
 
@@ -370,9 +388,6 @@ export default function InventoryPage({ lockedTab = null }) {
 
     setLoading(true);
     try {
-      // Pull discontinued flag + low_stock_value together — one round trip
-      // instead of two, and it keeps the "low stock" threshold per-product
-      // instead of a single hardcoded number for the whole table.
       const { data: staticData } = await supabase
         .from(staticTable(t))
         .select("id, discontinued, low_stock_value");
@@ -388,6 +403,7 @@ export default function InventoryPage({ lockedTab = null }) {
       const { data: invRows } = await query;
 
       let txTotals = {};
+      let countedIds = new Set();
       if (!isHistory) {
         const { data: txRows } = await supabase
           .from(txTable(t))
@@ -395,12 +411,14 @@ export default function InventoryPage({ lockedTab = null }) {
           .is("finalized_at", null)
           .is("removed_at", null);
         txTotals = sumPending(t, txRows);
+        countedIds = await loadCountedToday(t);
       }
 
       const merged = (invRows || []).map((row) => {
         const liveId = isHistory ? row.inventory_id : row.id;
         const tx = txTotals[liveId] ?? NO_PENDING;
-        return buildItem(t, row, liveId, tx, discontinuedIds, lowStockById);
+        const counted = isHistory ? true : countedIds.has(liveId);
+        return buildItem(t, row, liveId, tx, discontinuedIds, lowStockById, counted);
       });
 
       sortItems(merged);
@@ -461,12 +479,8 @@ export default function InventoryPage({ lockedTab = null }) {
   // ── deletePendingTxSince ─────────────────────────────────────────────────
   // Time-range based undo path. Kept as a fallback for session/close_day
   // undo and for older item-change entries that predate exact tx-id
-  // tracking. Note this is vulnerable to client/server clock skew (a
-  // client-generated `since` can land after the server-assigned
-  // `created_at` of a row just inserted), which can cause a 0-row UPDATE
-  // that silently leaves the tx row looking "Finalized" instead of
-  // "Deleted". Where possible (single item undo), prefer exact tx ids —
-  // see attachTxIdToItemChange / entry.txIds in undoItemChange.
+  // tracking. Vulnerable to client/server clock skew; where possible
+  // (single item undo), prefer exact tx ids.
   async function deletePendingTxSince(t, since, inventoryId, reason = "deleted") {
     let query = supabase
       .from(txTable(t))
@@ -475,7 +489,7 @@ export default function InventoryPage({ lockedTab = null }) {
       .gte("created_at", since);
     if (inventoryId) query = query.eq("inventory_id", inventoryId);
 
-    const { data, error } = await query.select("id"); // .select() to see affected rows
+    const { data, error } = await query.select("id");
     if (error) throw error;
 
     if (!data || data.length === 0) {
@@ -510,9 +524,6 @@ export default function InventoryPage({ lockedTab = null }) {
   // ─── boot ─────────────────────────────────────────────────────────────────
 
   useEffect(() => {
-    // Boot with the initial tab (Raw on the standalone page, or the locked
-    // tab when embedded); any other visible tabs get prewarmed in the
-    // background below so they still open instantly once the user switches.
     const t = tabRef.current;
     async function boot() {
       await resetDailyIfNeeded();
@@ -549,19 +560,18 @@ export default function InventoryPage({ lockedTab = null }) {
         (staticData || []).map((r) => [r.id, Number(r.low_stock_value ?? DEFAULT_LOW_STOCK_VALUE)])
       );
 
-      const [{ data: invRows }, { data: txRows }] = await Promise.all([
+      const [{ data: invRows }, { data: txRows }, countedIds] = await Promise.all([
         supabase.from(invTable(t)).select("*"),
         supabase
           .from(txTable(t))
           .select(txSelect(t))
           .is("finalized_at", null)
           .is("removed_at", null),
+        loadCountedToday(t),
       ]);
       const txTotals = sumPending(t, txRows);
-      // Same live recompute as loadData — see buildItem for why we don't
-      // just read row.loss. Signed convention (actual - current).
       const merged = (invRows || []).map((row) =>
-        buildItem(t, row, row.id, txTotals[row.id] ?? NO_PENDING, discontinuedIds, lowStockById)
+        buildItem(t, row, row.id, txTotals[row.id] ?? NO_PENDING, discontinuedIds, lowStockById, countedIds.has(row.id))
       );
       sortItems(merged);
       await saveInventorySnapshot(t, merged);
@@ -647,9 +657,6 @@ export default function InventoryPage({ lockedTab = null }) {
         const revertedIds = new Set(entry.rows.map((r) => r.id));
         const merged = cached.map((item) => {
           if (!revertedIds.has(item.id)) return item;
-          // Read the stored (pre-change) values straight off the snapshot
-          // row so the right columns are used for this tab (load_bal +
-          // return_bal on Finished, outgoing_bal elsewhere).
           const stored = entry.rows.find((r) => r.id === item.id);
           const pendingIn = Number(item._pendingIncoming ?? 0);
           const pendingOut = Number(item._pendingOutgoing ?? 0);
@@ -661,11 +668,10 @@ export default function InventoryPage({ lockedTab = null }) {
           const outgoing = Number(stored[oc] ?? 0) + pendingOut;
           const returned = hasReturn(t) ? Number(stored.return_bal ?? 0) + pendingRet : 0;
           const current_bal = beg_bal + incoming_bal + returned - outgoing;
-          // Recompute live, same as loadData/prewarmOtherTab, instead of
-          // trusting the snapshot's stored loss, which predates
-          // whatever pending tx is still layered back on top here.
-          // Signed convention (actual - current).
-          const actual_bal = Number(stored.actual_bal ?? 0);
+          const actual_bal =
+            rollsCurrentWhenUncounted(t) && !item._counted
+              ? current_bal
+              : Number(stored.actual_bal ?? 0);
           const loss = actual_bal - current_bal;
           return {
             ...item,
@@ -687,8 +693,6 @@ export default function InventoryPage({ lockedTab = null }) {
         setItems(merged);
 
         if (isOnline()) {
-          // Prefer deleting by the exact tx id(s) recorded at insert time —
-          // immune to clock skew, unlike the created_at >= since scan below.
           if (Array.isArray(entry.txIds) && entry.txIds.length > 0) {
             try {
               const { data, error } = await supabase
@@ -708,7 +712,6 @@ export default function InventoryPage({ lockedTab = null }) {
               console.error("[undoItemChange] failed to delete tx rows by id:", e.message);
             }
           } else if (entry.since) {
-            // Fallback for older entries created before tx ids were tracked.
             for (const itemId of revertedIds) {
               try {
                 await deletePendingTxSince(t, entry.since, itemId, "undone_item");
@@ -744,12 +747,7 @@ export default function InventoryPage({ lockedTab = null }) {
       return;
     }
 
-    // ── Fallback: no local entry (e.g. cleared by evictStaleQueueEntries
-    // on boot, or undo triggered from a different device/tab) — restore
-    // from the server-side undo_log instead. Without this branch the
-    // "↩ Item" button gets stuck on "…" forever whenever the local
-    // IndexedDB history is empty, since setUndoing("item") above would
-    // never be cleared.
+    // Fallback: no local entry — restore from the server-side undo_log.
     if (!isOnline()) {
       alert("No undo snapshot found.");
       setUndoing(null);
@@ -825,8 +823,6 @@ export default function InventoryPage({ lockedTab = null }) {
     const since = result.snapshot?.since;
     if (since) {
       try {
-        // deletePendingTxSince no longer filters by finalized_at, so
-        // manipulated rows are correctly caught and marked as undone_session.
         await deletePendingTxSince(t, since, undefined, "undone_session");
       } catch (e) {
         alert(
@@ -963,26 +959,32 @@ export default function InventoryPage({ lockedTab = null }) {
       const { data: allInv, error: e2 } = await supabase.from(invTable(t)).select("*");
       if (e2) throw e2;
 
+      const countedIds = await loadCountedToday(t, { strict: true });
+
       const finalizedTxIds = (txRows || []).map((r) => r.id);
       await saveCloseDaySnapshot(t, finalizedTxIds, today);
 
       const totals = sumPending(t, txRows);
+      const rolls = rollsCurrentWhenUncounted(t);
 
       const finalRows = (allInv || []).map((row) => {
         const tt = totals[row.id];
-        if (!tt) return row;
-        const incoming_bal = Number(row.incoming_bal ?? 0) + tt.incoming;
-        const outgoing = Number(row[oc] ?? 0) + tt.outgoing;
-        const returned = withReturn ? Number(row.return_bal ?? 0) + tt.returned : 0;
+        if (!tt && !rolls) return row;
+        const p = tt ?? NO_PENDING;
+        const incoming_bal = Number(row.incoming_bal ?? 0) + p.incoming;
+        const outgoing = Number(row[oc] ?? 0) + p.outgoing;
+        const returned = withReturn ? Number(row.return_bal ?? 0) + p.returned : 0;
         // BO is tracked only — it is NOT part of current_bal below.
-        const bo = hasBO(t) ? Number(row.bo_bal ?? 0) + tt.bo : 0;
+        const bo = hasBO(t) ? Number(row.bo_bal ?? 0) + p.bo : 0;
         const current_bal = Number(row.beg_bal ?? 0) + incoming_bal + returned - outgoing;
-        const actual_bal = Number(row.actual_bal ?? current_bal);
-        // Signed convention (actual - current): negative = shortage,
-        // positive = surplus, zero = no discrepancy. This is the value
-        // that gets persisted into *_inventory and *_inventory_history —
-        // downstream readers (Records page, Transaction Logs) trust this
-        // column directly rather than recomputing.
+        // Counted today -> keep the counted value. Not counted (Finished) ->
+        // the ending balance IS the actual, so tomorrow begins from it.
+        const actual_bal =
+          rolls && !countedIds.has(row.id)
+            ? current_bal
+            : Number(row.actual_bal ?? current_bal);
+        // Signed convention (actual - current). Persisted into *_inventory
+        // and *_inventory_history; Records / Transaction Logs trust it.
         const loss = actual_bal - current_bal;
         return {
           ...row,
@@ -1067,7 +1069,9 @@ export default function InventoryPage({ lockedTab = null }) {
       await loadData(t, "");
       await checkUndoAvailability(t);
       alert(
-        "Finalized. Balances rolled forward. Tomorrow's beginning balance = today's actual count."
+        rollsCurrentWhenUncounted(t)
+          ? "Finalized. Balances rolled forward. Tomorrow's beginning balance = today's ending balance (the counted value if you counted the item, otherwise the current balance)."
+          : "Finalized. Balances rolled forward. Tomorrow's beginning balance = today's actual count."
       );
     } else {
       await checkFinalizedFor(t);
@@ -1089,9 +1093,6 @@ export default function InventoryPage({ lockedTab = null }) {
       const since = await saveSnapshot("item_change", t);
       const insertedTxId = await updateFn();
 
-      // Tie the exact tx row id to the local undo entry. This is what undo
-      // uses to delete precisely the right row, instead of guessing via a
-      // created_at >= since time window (which clock skew can break).
       if (insertedTxId) {
         const localEntry = await peekItemChange(t);
         if (localEntry) await attachTxIdToItemChange(t, localEntry.id, insertedTxId);
