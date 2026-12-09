@@ -1,5 +1,7 @@
 "use client";
 
+import BegBalCell from "./BegBalCell";
+
 // Two warehouses → consistent blue/green assignment, black text for readability.
 // Hash-based so the same warehouse name always gets the same color.
 function warehouseStyle(name) {
@@ -15,7 +17,12 @@ function warehouseStyle(name) {
 // rare — loadData/prewarmOtherTab in the page already default it to 10).
 const DEFAULT_LOW_STOCK_VALUE = 10;
 
-export default function InventoryTable({ items, loading, onSelect, isFinalized, warehouseFilter, tab }) {
+// onEditBegBal(item, value) -> Promise<boolean>   (from the inventory page)
+// canEditBegBal: false on history dates and when today is finalized.
+export default function InventoryTable({
+  items, loading, onSelect, isFinalized, warehouseFilter, tab,
+  onEditBegBal, canEditBegBal = false,
+}) {
   // Finished Products use Incoming / Load / Return / BO (load_bal, return_bal, bo_bal).
   // Raw Materials and Packaging keep Incoming / Outgoing (outgoing_bal).
   // BO (bad order) is tracked only and is NOT counted in Current.
@@ -132,8 +139,18 @@ export default function InventoryTable({ items, loading, onSelect, isFinalized, 
                   )}
                 </td>
 
-                {/* Numeric columns */}
-                <td className="px-4 py-3 text-right text-gray-500">{item.beg_bal}</td>
+                {/* Beg — editable. stopPropagation so clicking the box does
+                    not open the row's manipulation panel. */}
+                <td
+                  className="px-4 py-3 text-right text-gray-500"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <BegBalCell
+                    value={item.beg_bal}
+                    disabled={!canEditBegBal || isDiscontinued || !onEditBegBal}
+                    onCommit={(v) => onEditBegBal(item, v)}
+                  />
+                </td>
                 <td className="px-4 py-3 text-right font-semibold text-green-600">
                   {item.incoming_bal > 0 ? `+${item.incoming_bal}` : item.incoming_bal}
                 </td>

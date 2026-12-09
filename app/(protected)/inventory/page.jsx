@@ -30,7 +30,7 @@ import DashboardCards from "@/components/DashboardCards";
 // outCol:    the column holding outgoing stock. Finished Products renamed it
 //            to "load_bal"; Raw + Packaging still use "outgoing_bal".
 // hasReturn: Finished Products also have "return_bal". A return puts stock
-//            back, so current = beg + incoming + return - outgoing/load.
+//            back (see calcCurrent below for the exact formula).
 // BO (bad order): Finished Products also have "bo_bal". It is TRACKED ONLY —
 //            it never enters current_bal (see hasBO below).
 //
@@ -48,6 +48,7 @@ const TAB_CONFIG = {
     outCol: "outgoing_bal",
     hasReturn: false,
     label: "Raw",
+    ledgerType: "RAW_MATERIAL",
   },
   finished: {
     tx: "finished_products_transaction_log",
@@ -59,6 +60,7 @@ const TAB_CONFIG = {
     outCol: "load_bal",
     hasReturn: true,
     label: "Finished",
+    ledgerType: "FINISHED_PRODUCT",
   },
   packaging: {
     tx: "packaging_transaction_log",
@@ -70,11 +72,27 @@ const TAB_CONFIG = {
     outCol: "outgoing_bal",
     hasReturn: false,
     label: "Packaging",
+    ledgerType: null, // inventory_ledger only allows RAW_MATERIAL / FINISHED_PRODUCT
   },
 };
 const TAB_ORDER = ["raw", "packaging"];
 
 const DEFAULT_LOW_STOCK_VALUE = 10;
+
+// ─── current_bal formula ──────────────────────────────────────────────────
+// Finished Products:  current = incoming - (load - return)
+//                     (beginning balance is NOT part of it, as requested)
+// Raw / Packaging:    current = beg + incoming - outgoing
+//
+// Set this to true to put beg_bal back into the Finished formula:
+//                     current = beg + incoming - (load - return)
+const FINISHED_CURRENT_INCLUDES_BEG = false;
+
+function calcCurrent(t, beg, incoming, returned, outgoing) {
+  const base = Number(incoming ?? 0) - (Number(outgoing ?? 0) - Number(returned ?? 0));
+  if (t === "finished" && !FINISHED_CURRENT_INCLUDES_BEG) return base;
+  return Number(beg ?? 0) + base;
+}
 
 function cfg(tab) { return TAB_CONFIG[tab] ?? TAB_CONFIG.finished; }
 function txTable(tab) { return cfg(tab).tx; }
@@ -133,7 +151,7 @@ function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById, counted = 
   const returned = withReturn ? Number(row.return_bal ?? 0) + tx.returned : 0;
   // BO is tracked only — it is NOT part of current_bal below.
   const bo_bal = hasBO(t) ? Number(row.bo_bal ?? 0) + tx.bo : 0;
-  const current_bal = beg_bal + incoming_bal + returned - outgoing;
+  const current_bal = calcCurrent(t, beg_bal, incoming_bal, returned, outgoing);
   const actual_bal =
     rollsCurrentWhenUncounted(t) && !counted ? current_bal : storedActual;
   // Loss is recomputed live from the displayed current_bal.
@@ -667,7 +685,7 @@ export default function InventoryPage({ lockedTab = null }) {
           const incoming_bal = Number(stored.incoming_bal ?? 0) + pendingIn;
           const outgoing = Number(stored[oc] ?? 0) + pendingOut;
           const returned = hasReturn(t) ? Number(stored.return_bal ?? 0) + pendingRet : 0;
-          const current_bal = beg_bal + incoming_bal + returned - outgoing;
+          const current_bal = calcCurrent(t, beg_bal, incoming_bal, returned, outgoing);
           const actual_bal =
             rollsCurrentWhenUncounted(t) && !item._counted
               ? current_bal
@@ -976,7 +994,7 @@ export default function InventoryPage({ lockedTab = null }) {
         const returned = withReturn ? Number(row.return_bal ?? 0) + p.returned : 0;
         // BO is tracked only — it is NOT part of current_bal below.
         const bo = hasBO(t) ? Number(row.bo_bal ?? 0) + p.bo : 0;
-        const current_bal = Number(row.beg_bal ?? 0) + incoming_bal + returned - outgoing;
+        const current_bal = calcCurrent(t, row.beg_bal, incoming_bal, returned, outgoing);
         // Counted today -> keep the counted value. Not counted (Finished) ->
         // the ending balance IS the actual, so tomorrow begins from it.
         const actual_bal =
@@ -1152,6 +1170,83 @@ export default function InventoryPage({ lockedTab = null }) {
     );
   }, []);
 
+  // ─── edit beginning balance ───────────────────────────────────────────────
+  // Goes through requestManipulationUpdate so it is covered by Undo → Item /
+  // Session, and blocked when today is finalized. Returns true if accepted.
+  // Wired to the table via the `onEditBegBal` prop.
+  async function editBegBal(item, rawValue) {
+    const t = tabRef.current;
+    const next = Math.trunc(Number(rawValue));
+
+    if (dateNow() !== "") return false;
+    if (item._discontinued) {
+      setManipulationError(
+        "⛔ This product is discontinued and cannot be edited. Re-activate it in the Products page first."
+      );
+      return false;
+    }
+    if (alreadyFinalized) {
+      setManipulationError(
+        "🔒 Today is finalized. You cannot edit inventory balances. Please undo the finalize or wait until tomorrow."
+      );
+      return false;
+    }
+    if (!Number.isFinite(next) || next < 0) {
+      setManipulationError("Beginning balance must be a whole number, 0 or more.");
+      return false;
+    }
+    const old = Number(item.beg_bal ?? 0);
+    if (next === old) return true;
+
+    setManipulationError(null);
+
+    requestManipulationUpdate(async () => {
+      try {
+        if (isOnline()) {
+          const { error } = await supabase
+            .from(invTable(t))
+            .update({ beg_bal: next })
+            .eq("id", item.id);
+          if (error) throw error;
+        } else {
+          await writeInventory(invTable(t), item.id, { beg_bal: next });
+        }
+      } catch (e) {
+        setManipulationError("Failed to save beginning balance: " + e.message);
+        return null;
+      }
+
+      // Update the row on screen right away.
+      const oc = outCol(t);
+      const current_bal = calcCurrent(t, next, item.incoming_bal, item.return_bal ?? 0, item[oc]);
+      const actual_bal =
+        rollsCurrentWhenUncounted(t) && !item._counted ? current_bal : Number(item.actual_bal ?? 0);
+      applyLocalPatch(item.id, { beg_bal: next, current_bal, actual_bal, loss: actual_bal - current_bal });
+
+      // Audit trail (best effort).
+      const ledgerType = cfg(t).ledgerType;
+      if (isOnline() && ledgerType) {
+        try {
+          const { data: auth } = await supabase.auth.getUser();
+          await supabase.from("inventory_ledger").insert({
+            inventory_type: ledgerType,
+            inventory_id: item.id,
+            inventory_date: todayLocal(),
+            field_changed: "beg_bal",
+            old_value: old,
+            new_value: next,
+            changed_by: auth?.user?.id ?? null,
+          });
+        } catch (e) {
+          console.error("[editBegBal] ledger insert failed:", e);
+        }
+      }
+      return null; // no transaction row was created
+    });
+
+    return true;
+  }
+
   // ─── filter items ─────────────────────────────────────────────────────────
 
   const filteredItems = useMemo(() => {
@@ -1311,6 +1406,8 @@ export default function InventoryPage({ lockedTab = null }) {
           isFinalized={alreadyFinalized && date === ""}
           warehouseFilter={warehouseFilter}
           tab={tab}
+          onEditBegBal={editBegBal}
+          canEditBegBal={date === "" && !alreadyFinalized}
         />
       </div>
 
