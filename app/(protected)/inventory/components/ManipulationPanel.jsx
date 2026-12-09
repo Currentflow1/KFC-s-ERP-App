@@ -135,7 +135,13 @@ function warehouseStyle(name) {
     : "bg-green-100 text-black border border-green-200";
 }
 
-export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocalPatch, isFinalized = false }) {
+// `historyDate` (YYYY-MM-DD) is set when a PAST date is open on the page. In
+// that mode the panel only edits that day's actual count, via
+// onSavePastActual(item, value) -> { ok, error?, cancelled?, affected? }.
+export default function ManipulatePanel({
+  item, tab, onClose, onUpdated, onLocalPatch, isFinalized = false,
+  historyDate = null, onSavePastActual,
+}) {
   const supabase = createClient();
 
   // ─── Derive everything from TAB_CONFIG — no more isRaw booleans ───────────
@@ -169,6 +175,16 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
   const [representativeEmployee, setRepresentativeEmployee] = useState("");
   const [staffEmployee,          setStaffEmployee]          = useState("");
   const [supplierName,           setSupplierName]           = useState("");
+
+  // ── Past-day actual edit ──────────────────────────────────────────────────
+  const [pastActual, setPastActual] = useState(String(item.actual_bal ?? 0));
+  const [pastMsg,    setPastMsg]    = useState(null);
+
+  useEffect(() => {
+    setPastActual(String(item.actual_bal ?? 0));
+    setPastMsg(null);
+    setTxError(null);
+  }, [item.id, item.actual_bal, historyDate]);
 
   // ── Auth ──────────────────────────────────────────────────────────────────
   const [role,        setRole]        = useState(null);
@@ -514,6 +530,22 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
     setActual("");
   }
 
+  // ── Save a past day's actual count ────────────────────────────────────────
+
+  async function savePast() {
+    setTxError(null);
+    setPastMsg(null);
+    if (pastActual === "") { setTxError("Enter the actual count."); return; }
+    setSaving(true);
+    const res = await onSavePastActual?.(item, pastActual);
+    setSaving(false);
+    if (!res) return;
+    if (res.cancelled) return;
+    if (!res.ok) { setTxError(res.error || "Failed to save."); return; }
+    if (res.unchanged) { setPastMsg("No change — that is already the actual count."); return; }
+    onClose?.();
+  }
+
   const lossPreview = actual !== "" ? Math.max(0, displayedCurrent - Number(actual)) : null;
 
   // ── Loading ───────────────────────────────────────────────────────────────
@@ -543,6 +575,73 @@ export default function ManipulatePanel({ item, tab, onClose, onUpdated, onLocal
           <div className="text-3xl mb-2">🔒</div>
           <p className="text-sm font-semibold text-red-700">Access Restricted</p>
           <p className="text-xs text-red-600 mt-1">Only admins can manipulate inventory.</p>
+        </div>
+      </div>
+    );
+  }
+
+  // ── Past day: edit the actual count only ──────────────────────────────────
+
+  if (historyDate) {
+    const unchanged = pastActual !== "" && Number(pastActual) === Number(item.actual_bal ?? 0);
+    return (
+      <div className="fixed bottom-6 right-6 bg-white text-black border shadow-lg p-4 w-80 rounded-lg z-10 max-h-[90vh] overflow-y-auto">
+        <div className="flex justify-between items-start mb-3">
+          <div>
+            <h2 className="font-bold text-base leading-tight text-black">{item.name}</h2>
+            <span className="inline-flex items-center gap-1 text-xs font-semibold mt-1 px-2 py-0.5 rounded-full bg-blue-100 text-black border border-blue-200">
+              📅 {historyDate}
+            </span>
+          </div>
+          <button onClick={onClose} className="text-black hover:text-gray-600 text-lg leading-none ml-2 shrink-0">✕</button>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2 mb-3 text-center text-xs">
+          <div className="bg-gray-50 rounded p-2">
+            <div className="text-black mb-0.5">Beg</div>
+            <div className="font-semibold text-black">{Number(item.beg_bal ?? 0)}</div>
+          </div>
+          <div className="bg-gray-50 rounded p-2">
+            <div className="text-black mb-0.5">Current</div>
+            <div className="font-semibold text-black">{displayedCurrent}</div>
+          </div>
+          <div className="bg-gray-50 rounded p-2">
+            <div className="text-black mb-0.5">Actual</div>
+            <div className="font-semibold text-black">{Number(item.actual_bal ?? 0)}</div>
+          </div>
+        </div>
+
+        <div className="border-t border-gray-100 pt-3 space-y-2">
+          <p className="text-xs font-semibold text-black">Edit actual count for this day</p>
+
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-semibold uppercase tracking-wide text-black">Actual count</label>
+            <input
+              value={pastActual}
+              onChange={(e) => { setPastActual(e.target.value); setTxError(null); setPastMsg(null); }}
+              onKeyDown={(e) => { if (e.key === "Enter") savePast(); }}
+              type="number"
+              min="0"
+              step="1"
+              className="border border-gray-300 p-2 w-full rounded text-sm text-black placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+
+          <p className="text-[11px] text-gray-600">
+            The next day's beginning balance becomes this actual count. Later days that were not
+            counted are recalculated too, and the current beginning balance follows.
+          </p>
+
+          {txError && <p className="text-xs text-red-600">{txError}</p>}
+          {pastMsg && <p className="text-xs text-green-700">{pastMsg}</p>}
+
+          <button
+            onClick={savePast}
+            disabled={saving || unchanged}
+            className="bg-purple-600 hover:bg-purple-700 text-white w-full py-2 rounded text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {saving ? "Saving…" : "Save actual & update next days"}
+          </button>
         </div>
       </div>
     );

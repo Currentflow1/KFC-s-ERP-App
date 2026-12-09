@@ -1,4 +1,4 @@
-"use client";
+"use client"
 
 import { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { createClient } from "@/lib/supabaseClient";
@@ -30,9 +30,12 @@ import DashboardCards from "@/components/DashboardCards";
 // outCol:    the column holding outgoing stock. Finished Products renamed it
 //            to "load_bal"; Raw + Packaging still use "outgoing_bal".
 // hasReturn: Finished Products also have "return_bal". A return puts stock
-//            back (see calcCurrent below for the exact formula).
+//            back, so current = beg + incoming + return - outgoing/load.
+//            (same as: (beg + incoming) - (load - return))
 // BO (bad order): Finished Products also have "bo_bal". It is TRACKED ONLY —
 //            it never enters current_bal (see hasBO below).
+// ledgerType: inventory_ledger.inventory_type for audit rows (Packaging isn't
+//            allowed by that table's check constraint, so it is skipped).
 //
 // NOTE: "finished" stays in TAB_CONFIG but is no longer shown on this page's
 // own tab bar — the Finished Products Inventory lives in Deliveries, which
@@ -72,27 +75,12 @@ const TAB_CONFIG = {
     outCol: "outgoing_bal",
     hasReturn: false,
     label: "Packaging",
-    ledgerType: null, // inventory_ledger only allows RAW_MATERIAL / FINISHED_PRODUCT
+    ledgerType: null,
   },
 };
 const TAB_ORDER = ["raw", "packaging"];
 
 const DEFAULT_LOW_STOCK_VALUE = 10;
-
-// ─── current_bal formula ──────────────────────────────────────────────────
-// Finished Products:  current = incoming - (load - return)
-//                     (beginning balance is NOT part of it, as requested)
-// Raw / Packaging:    current = beg + incoming - outgoing
-//
-// Set this to true to put beg_bal back into the Finished formula:
-//                     current = beg + incoming - (load - return)
-const FINISHED_CURRENT_INCLUDES_BEG = false;
-
-function calcCurrent(t, beg, incoming, returned, outgoing) {
-  const base = Number(incoming ?? 0) - (Number(outgoing ?? 0) - Number(returned ?? 0));
-  if (t === "finished" && !FINISHED_CURRENT_INCLUDES_BEG) return base;
-  return Number(beg ?? 0) + base;
-}
 
 function cfg(tab) { return TAB_CONFIG[tab] ?? TAB_CONFIG.finished; }
 function txTable(tab) { return cfg(tab).tx; }
@@ -151,7 +139,7 @@ function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById, counted = 
   const returned = withReturn ? Number(row.return_bal ?? 0) + tx.returned : 0;
   // BO is tracked only — it is NOT part of current_bal below.
   const bo_bal = hasBO(t) ? Number(row.bo_bal ?? 0) + tx.bo : 0;
-  const current_bal = calcCurrent(t, beg_bal, incoming_bal, returned, outgoing);
+  const current_bal = beg_bal + incoming_bal + returned - outgoing;
   const actual_bal =
     rollsCurrentWhenUncounted(t) && !counted ? current_bal : storedActual;
   // Loss is recomputed live from the displayed current_bal.
@@ -198,11 +186,11 @@ function sortItems(list) {
 
 // Pinned to the business timezone so this page and the Order Table always
 // agree on which day is "today" (must match business_today() in the database).
-function todayLocal() {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit",
-  }).format(new Date());
-}
+const bizDayFmt = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit",
+});
+function todayLocal() { return bizDayFmt.format(new Date()); }
+function bizDayOf(iso) { return bizDayFmt.format(new Date(iso)); }
 function isOnline() { return typeof navigator === "undefined" ? true : navigator.onLine; }
 
 function WarehouseMultiSelect({ options, selected, onChange }) {
@@ -611,6 +599,7 @@ export default function InventoryPage({ lockedTab = null }) {
     setManipulationError(null);
     setWarehouseFilter([]);
     setSearch("");
+    setActiveItem(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, date, booted]);
 
@@ -685,7 +674,7 @@ export default function InventoryPage({ lockedTab = null }) {
           const incoming_bal = Number(stored.incoming_bal ?? 0) + pendingIn;
           const outgoing = Number(stored[oc] ?? 0) + pendingOut;
           const returned = hasReturn(t) ? Number(stored.return_bal ?? 0) + pendingRet : 0;
-          const current_bal = calcCurrent(t, beg_bal, incoming_bal, returned, outgoing);
+          const current_bal = beg_bal + incoming_bal + returned - outgoing;
           const actual_bal =
             rollsCurrentWhenUncounted(t) && !item._counted
               ? current_bal
@@ -994,7 +983,7 @@ export default function InventoryPage({ lockedTab = null }) {
         const returned = withReturn ? Number(row.return_bal ?? 0) + p.returned : 0;
         // BO is tracked only — it is NOT part of current_bal below.
         const bo = hasBO(t) ? Number(row.bo_bal ?? 0) + p.bo : 0;
-        const current_bal = calcCurrent(t, row.beg_bal, incoming_bal, returned, outgoing);
+        const current_bal = Number(row.beg_bal ?? 0) + incoming_bal + returned - outgoing;
         // Counted today -> keep the counted value. Not counted (Finished) ->
         // the ending balance IS the actual, so tomorrow begins from it.
         const actual_bal =
@@ -1096,6 +1085,152 @@ export default function InventoryPage({ lockedTab = null }) {
     }
   }
 
+  // ─── edit a PAST day's actual count ───────────────────────────────────────
+  // Used by the panel when a past date is open. It:
+  //   1. sets that day's actual (and its loss) in the history table;
+  //   2. makes each following saved day begin with the previous day's actual,
+  //      recomputing its current / loss. If a following day was not counted,
+  //      its actual follows too (Finished: = its current; Raw/Packaging: =
+  //      previous actual), so the change carries forward. A day that WAS
+  //      counted (count correction in the tx log) keeps its counted value;
+  //   3. updates the live (today / next) row's beginning balance the same way.
+  // Every changed value is written to inventory_ledger (Raw + Finished).
+  // Needs internet. Not covered by the Undo buttons — the ledger is the record.
+  async function savePastActual(item, rawValue) {
+    const t = tabRef.current;
+    const day = dateRef.current;
+    if (!day) return { ok: false, error: "Open a past date first." };
+    if (!isOnline()) return { ok: false, error: "Editing a past day needs an internet connection." };
+
+    const next = Math.trunc(Number(rawValue));
+    if (rawValue === "" || !Number.isFinite(next) || next < 0) {
+      return { ok: false, error: "Actual count must be a whole number, 0 or more." };
+    }
+
+    const oc = outCol(t);
+    const withReturn = hasReturn(t);
+    const rolls = rollsCurrentWhenUncounted(t);
+    const curOf = (r) =>
+      Number(r.beg_bal ?? 0) + Number(r.incoming_bal ?? 0) +
+      (withReturn ? Number(r.return_bal ?? 0) : 0) - Number(r[oc] ?? 0);
+
+    try {
+      // This day and every later saved day for this item.
+      const { data: hist, error: hErr } = await supabase
+        .from(histTable(t))
+        .select("*")
+        .eq("inventory_id", item.id)
+        .gte("inventory_date", day)
+        .order("inventory_date", { ascending: true });
+      if (hErr) throw hErr;
+      if (!hist?.length || hist[0].inventory_date !== day) {
+        return { ok: false, error: "No saved record found for that day." };
+      }
+      const rows = hist.map((r) => ({ ...r }));
+
+      // Days on which this item was physically counted.
+      const { data: txs, error: tErr } = await supabase
+        .from(txTable(t))
+        .select("created_at")
+        .eq("inventory_id", item.id)
+        .eq("transaction_type", "count_correction")
+        .is("removed_at", null)
+        .gte("created_at", `${day}T00:00:00+08:00`);
+      if (tErr) throw tErr;
+      const countedDays = new Set((txs || []).map((r) => bizDayOf(r.created_at)));
+
+      const ledger = [];
+      const changed = [];
+
+      // The edited day.
+      const first = rows[0];
+      const oldFirst = Number(first.actual_bal ?? 0);
+      if (oldFirst === next) return { ok: true, affected: 0, unchanged: true };
+      first.actual_bal = next;
+      first.loss = next - curOf(first);
+      changed.push(first);
+      ledger.push({ date: day, field: "actual_bal", old: oldFirst, neu: next });
+
+      // Later saved days.
+      let prev = next;
+      for (let i = 1; i < rows.length; i++) {
+        const r = rows[i];
+        const oldBeg = Number(r.beg_bal ?? 0);
+        const oldAct = Number(r.actual_bal ?? 0);
+        r.beg_bal = prev;
+        r.current_bal = curOf(r);
+        const counted = countedDays.has(r.inventory_date);
+        const act = counted ? oldAct : rolls ? r.current_bal : prev;
+        r.actual_bal = act;
+        r.loss = act - r.current_bal;
+        if (oldBeg !== prev || oldAct !== act) {
+          changed.push(r);
+          if (oldBeg !== prev) ledger.push({ date: r.inventory_date, field: "beg_bal", old: oldBeg, neu: prev });
+          if (oldAct !== act) ledger.push({ date: r.inventory_date, field: "actual_bal", old: oldAct, neu: act });
+        }
+        prev = act;
+      }
+
+      // The live row (today, or tomorrow if today is already finalized).
+      const { data: live, error: lErr } = await supabase
+        .from(invTable(t)).select("*").eq("id", item.id).maybeSingle();
+      if (lErr) throw lErr;
+      let livePatch = null;
+      if (live) {
+        const today = todayLocal();
+        const liveIsTomorrow = rows[rows.length - 1].inventory_date === today;
+        const countedToday = !liveIsTomorrow && countedDays.has(today);
+        const cur = curOf({ ...live, beg_bal: prev });
+        const act = countedToday ? Number(live.actual_bal ?? 0) : rolls ? cur : prev;
+        livePatch = { beg_bal: prev, current_bal: cur, actual_bal: act, loss: act - cur };
+        const oldLiveBeg = Number(live.beg_bal ?? 0);
+        if (oldLiveBeg !== prev) ledger.push({ date: today, field: "beg_bal", old: oldLiveBeg, neu: prev });
+      }
+
+      const later = changed.length - 1;
+      const ok = confirm(
+        `Change the actual count for ${item.name} on ${day} to ${next}?\n\n` +
+        `${later} later saved day(s)${livePatch ? " and the current beginning balance" : ""} ` +
+        `will be recalculated so each day begins with the previous day's actual count.`
+      );
+      if (!ok) return { ok: false, cancelled: true };
+
+      const { error: uErr } = await supabase.from(histTable(t)).upsert(changed, { onConflict: "id" });
+      if (uErr) throw uErr;
+
+      if (livePatch) {
+        const { error: e2 } = await supabase.from(invTable(t)).update(livePatch).eq("id", item.id);
+        if (e2) throw new Error("The past days were saved, but updating the live beginning balance failed: " + e2.message);
+      }
+
+      // Audit trail (best effort).
+      const ledgerType = cfg(t).ledgerType;
+      if (ledgerType && ledger.length) {
+        try {
+          const { data: auth } = await supabase.auth.getUser();
+          await supabase.from("inventory_ledger").insert(
+            ledger.map((l) => ({
+              inventory_type: ledgerType,
+              inventory_id: item.id,
+              inventory_date: l.date,
+              field_changed: l.field,
+              old_value: l.old,
+              new_value: l.neu,
+              changed_by: auth?.user?.id ?? null,
+            }))
+          );
+        } catch (e) {
+          console.error("[savePastActual] ledger insert failed:", e);
+        }
+      }
+
+      await loadData(t, day);
+      return { ok: true, affected: later };
+    } catch (e) {
+      return { ok: false, error: e.message || String(e) };
+    }
+  }
+
   // ─── manipulation ─────────────────────────────────────────────────────────
 
   function requestManipulationUpdate(updateFn) {
@@ -1147,6 +1282,13 @@ export default function InventoryPage({ lockedTab = null }) {
   }
 
   function handleSelectItem(item) {
+    // Past days: only the actual count can be edited (discontinued items too).
+    if (date !== "") {
+      setManipulationError(null);
+      setActiveItem(item);
+      return;
+    }
+
     if (item._discontinued) {
       setManipulationError(
         "⛔ This product is discontinued and cannot be edited. Re-activate it in the Products page first."
@@ -1169,83 +1311,6 @@ export default function InventoryPage({ lockedTab = null }) {
       prev.map((it) => (it.id === itemId ? { ...it, ...patch } : it))
     );
   }, []);
-
-  // ─── edit beginning balance ───────────────────────────────────────────────
-  // Goes through requestManipulationUpdate so it is covered by Undo → Item /
-  // Session, and blocked when today is finalized. Returns true if accepted.
-  // Wired to the table via the `onEditBegBal` prop.
-  async function editBegBal(item, rawValue) {
-    const t = tabRef.current;
-    const next = Math.trunc(Number(rawValue));
-
-    if (dateNow() !== "") return false;
-    if (item._discontinued) {
-      setManipulationError(
-        "⛔ This product is discontinued and cannot be edited. Re-activate it in the Products page first."
-      );
-      return false;
-    }
-    if (alreadyFinalized) {
-      setManipulationError(
-        "🔒 Today is finalized. You cannot edit inventory balances. Please undo the finalize or wait until tomorrow."
-      );
-      return false;
-    }
-    if (!Number.isFinite(next) || next < 0) {
-      setManipulationError("Beginning balance must be a whole number, 0 or more.");
-      return false;
-    }
-    const old = Number(item.beg_bal ?? 0);
-    if (next === old) return true;
-
-    setManipulationError(null);
-
-    requestManipulationUpdate(async () => {
-      try {
-        if (isOnline()) {
-          const { error } = await supabase
-            .from(invTable(t))
-            .update({ beg_bal: next })
-            .eq("id", item.id);
-          if (error) throw error;
-        } else {
-          await writeInventory(invTable(t), item.id, { beg_bal: next });
-        }
-      } catch (e) {
-        setManipulationError("Failed to save beginning balance: " + e.message);
-        return null;
-      }
-
-      // Update the row on screen right away.
-      const oc = outCol(t);
-      const current_bal = calcCurrent(t, next, item.incoming_bal, item.return_bal ?? 0, item[oc]);
-      const actual_bal =
-        rollsCurrentWhenUncounted(t) && !item._counted ? current_bal : Number(item.actual_bal ?? 0);
-      applyLocalPatch(item.id, { beg_bal: next, current_bal, actual_bal, loss: actual_bal - current_bal });
-
-      // Audit trail (best effort).
-      const ledgerType = cfg(t).ledgerType;
-      if (isOnline() && ledgerType) {
-        try {
-          const { data: auth } = await supabase.auth.getUser();
-          await supabase.from("inventory_ledger").insert({
-            inventory_type: ledgerType,
-            inventory_id: item.id,
-            inventory_date: todayLocal(),
-            field_changed: "beg_bal",
-            old_value: old,
-            new_value: next,
-            changed_by: auth?.user?.id ?? null,
-          });
-        } catch (e) {
-          console.error("[editBegBal] ledger insert failed:", e);
-        }
-      }
-      return null; // no transaction row was created
-    });
-
-    return true;
-  }
 
   // ─── filter items ─────────────────────────────────────────────────────────
 
@@ -1290,6 +1355,13 @@ export default function InventoryPage({ lockedTab = null }) {
               </p>
             </div>
           </div>
+        </div>
+      )}
+
+      {date !== "" && (
+        <div className="mb-4 rounded-md border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm text-blue-800">
+          Viewing {date}. Click a product to correct that day's <strong>actual count</strong> —
+          the following days will start from the corrected value.
         </div>
       )}
 
@@ -1406,20 +1478,20 @@ export default function InventoryPage({ lockedTab = null }) {
           isFinalized={alreadyFinalized && date === ""}
           warehouseFilter={warehouseFilter}
           tab={tab}
-          onEditBegBal={editBegBal}
-          canEditBegBal={date === "" && !alreadyFinalized}
         />
       </div>
 
       {activeItem && (
         <ManipulatePanel
-          key={activeItem.id}
+          key={`${activeItem.id}-${date}`}
           item={activeItem}
           tab={tab}
           onClose={() => setActiveItem(null)}
           onUpdated={(fn) => requestManipulationUpdate(fn)}
           onLocalPatch={applyLocalPatch}
           isFinalized={alreadyFinalized && date === ""}
+          historyDate={date !== "" ? date : null}
+          onSavePastActual={savePastActual}
         />
       )}
     </div>
