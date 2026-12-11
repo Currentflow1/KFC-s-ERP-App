@@ -12,14 +12,14 @@ import InventoryPage from "../inventory/page";
 // ─────────────────────────────────────────────────────────────────────────────
 // Deliveries  (view-only)
 //
-//   Loading Slips  – Load and Return as ONE combined value (net = load − return),
+//   Loading Slips  – Load and Return as ONE combined value (Load + Return),
 //                    one row per agent.
 //   Incoming Slips – Incoming only, one row per employee.
 //   Returns Slips  – Returns only, one row per agent.
 //   BO Slips       – Bad orders only, one row per agent.
 //   Each slip opens as a weekly sheet (Product × Mon–Sun, with the area under
 //   each date) — same layout as the loading .xls. The Area row is printed too.
-//   Weekly Total   – net load across agents (the TOTAL sheet)
+//   Weekly Total   – total load (Load + Return) across agents (the TOTAL sheet)
 //   Order Table / Transaction Logs / Inventory – the Finished Products tabs
 //
 // DATA SOURCE: finished_products_transaction_log (agent_employee,
@@ -36,9 +36,9 @@ const MONTHS      = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Se
 const SLIP_KINDS = {
   slips: {
     title: "Loading slip", who: "agent_employee", whoLabel: "Agent",
-    totalLabel: "Net load (pcs)", noun: "Load or Return", source: "Load / Return",
-    qty: (r) => num(r.load_bal) - num(r.return_bal),
-    hint: "Quantities are Load minus Returns.",
+    totalLabel: "Total load (pcs)", noun: "Load or Return", source: "Load / Return",
+    qty: (r) => num(r.load_bal) + num(r.return_bal),
+    hint: "Quantities are Load plus Returns.",
   },
   incoming: {
     title: "Incoming slip", who: "janitor_employee", whoLabel: "Employee",
@@ -297,7 +297,7 @@ export default function Deliveries() {
   useEffect(() => { setSlipAgent(null); }, [view]);
 
   // ── Aggregates ────────────────────────────────────────────────────────────
-  // byAgent: net load by agent (feeds Weekly Total).
+  // byAgent: total load (Load + Return) by agent (feeds Weekly Total).
   // bySlip:  whichever slip tab is open.
 
   const byAgent = useMemo(() => aggregate(rows, SLIP_KINDS.slips, weekDates), [rows, weekDates]);
@@ -390,7 +390,7 @@ export default function Deliveries() {
       <div className="mb-5 print:hidden">
         <h1 className="text-xl font-semibold text-black">Deliveries</h1>
         <p className="text-sm text-gray-500 mt-0.5">
-          Weekly slips for Loading (Load minus Returns), Incoming, Returns and BO, plus the Finished Products orders, logs and inventory.
+          Weekly slips for Loading (Load plus Returns), Incoming, Returns and BO, plus the Finished Products orders, logs and inventory.
         </p>
       </div>
 
@@ -546,7 +546,7 @@ export default function Deliveries() {
         <div className="space-y-5">
           <div className="bg-white border border-gray-200 rounded-lg shadow-sm overflow-hidden">
             <div className="px-4 py-3 border-b border-gray-200 bg-gray-50">
-              <h2 className="text-sm font-semibold text-black">Net load by product (pieces, Load minus Returns)</h2>
+              <h2 className="text-sm font-semibold text-black">Total load by product (pieces, Load plus Returns)</h2>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm min-w-[800px]">

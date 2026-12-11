@@ -29,11 +29,11 @@ import DashboardCards from "@/components/DashboardCards";
 //
 // outCol:    the column holding outgoing stock. Finished Products renamed it
 //            to "load_bal"; Raw + Packaging still use "outgoing_bal".
-// hasReturn: Finished Products also have "return_bal". A return puts stock
-//            back, so current = beg + incoming + return - outgoing/load.
-//            (same as: (beg + incoming) - (load - return))
-// BO (bad order): Finished Products also have "bo_bal". It is TRACKED ONLY —
-//            it never enters current_bal (see hasBO below).
+// hasReturn: Finished Products also have "return_bal". It is TRACKED ONLY —
+//            it never enters current_bal.
+//            current_bal = (beg_bal + incoming_bal) - outgoing/load
+// BO (bad order): Finished Products also have "bo_bal". TRACKED ONLY —
+//            it never enters current_bal either (see hasBO below).
 // ledgerType: inventory_ledger.inventory_type for audit rows (Packaging isn't
 //            allowed by that table's check constraint, so it is skipped).
 //
@@ -136,13 +136,14 @@ function buildItem(t, row, liveId, tx, discontinuedIds, lowStockById, counted = 
   const storedActual = Number(row.actual_bal ?? 0);
   const incoming_bal = Number(row.incoming_bal ?? 0) + tx.incoming;
   const outgoing = Number(row[oc] ?? 0) + tx.outgoing;
+  // Return and BO are tracked only — NOT part of current_bal below.
   const returned = withReturn ? Number(row.return_bal ?? 0) + tx.returned : 0;
-  // BO is tracked only — it is NOT part of current_bal below.
   const bo_bal = hasBO(t) ? Number(row.bo_bal ?? 0) + tx.bo : 0;
-  const current_bal = beg_bal + incoming_bal + returned - outgoing;
+  // current = (beg + incoming) - outgoing/load
+  const current_bal = beg_bal + incoming_bal - outgoing;
   const actual_bal =
     rollsCurrentWhenUncounted(t) && !counted ? current_bal : storedActual;
-  // Loss is recomputed live from the displayed current_bal.
+  // Loss (S/O) is recomputed live from the displayed current_bal.
   // SIGNED convention (matches Records page + Transaction Logs):
   //   loss < 0  -> deficit / shortage  (actual < current)
   //   loss > 0  -> surplus             (actual > current)
@@ -673,8 +674,9 @@ export default function InventoryPage({ lockedTab = null }) {
           const beg_bal = Number(stored.beg_bal ?? 0);
           const incoming_bal = Number(stored.incoming_bal ?? 0) + pendingIn;
           const outgoing = Number(stored[oc] ?? 0) + pendingOut;
+          // Return is tracked only — NOT part of current_bal.
           const returned = hasReturn(t) ? Number(stored.return_bal ?? 0) + pendingRet : 0;
-          const current_bal = beg_bal + incoming_bal + returned - outgoing;
+          const current_bal = beg_bal + incoming_bal - outgoing;
           const actual_bal =
             rollsCurrentWhenUncounted(t) && !item._counted
               ? current_bal
@@ -980,10 +982,11 @@ export default function InventoryPage({ lockedTab = null }) {
         const p = tt ?? NO_PENDING;
         const incoming_bal = Number(row.incoming_bal ?? 0) + p.incoming;
         const outgoing = Number(row[oc] ?? 0) + p.outgoing;
+        // Return and BO are tracked only — NOT part of current_bal below.
         const returned = withReturn ? Number(row.return_bal ?? 0) + p.returned : 0;
-        // BO is tracked only — it is NOT part of current_bal below.
         const bo = hasBO(t) ? Number(row.bo_bal ?? 0) + p.bo : 0;
-        const current_bal = Number(row.beg_bal ?? 0) + incoming_bal + returned - outgoing;
+        // current = (beg + incoming) - outgoing/load
+        const current_bal = Number(row.beg_bal ?? 0) + incoming_bal - outgoing;
         // Counted today -> keep the counted value. Not counted (Finished) ->
         // the ending balance IS the actual, so tomorrow begins from it.
         const actual_bal =
@@ -1090,8 +1093,8 @@ export default function InventoryPage({ lockedTab = null }) {
   //   1. sets that day's actual (and its loss) in the history table;
   //   2. makes each following saved day begin with the previous day's actual,
   //      recomputing its current / loss. If a following day was not counted,
-  //      its actual follows too (Finished: = its current; Raw/Packaging: =
-  //      previous actual), so the change carries forward. A day that WAS
+  //      its actual follows too (Finished: = its current; Raw/Packaging:
+  //      = previous actual), so the change carries forward. A day that WAS
   //      counted (count correction in the tx log) keeps its counted value;
   //   3. updates the live (today / next) row's beginning balance the same way.
   // Every changed value is written to inventory_ledger (Raw + Finished).
@@ -1108,11 +1111,10 @@ export default function InventoryPage({ lockedTab = null }) {
     }
 
     const oc = outCol(t);
-    const withReturn = hasReturn(t);
     const rolls = rollsCurrentWhenUncounted(t);
+    // current = (beg + incoming) - outgoing/load. Return and BO are not included.
     const curOf = (r) =>
-      Number(r.beg_bal ?? 0) + Number(r.incoming_bal ?? 0) +
-      (withReturn ? Number(r.return_bal ?? 0) : 0) - Number(r[oc] ?? 0);
+      Number(r.beg_bal ?? 0) + Number(r.incoming_bal ?? 0) - Number(r[oc] ?? 0);
 
     try {
       // This day and every later saved day for this item.
@@ -1146,8 +1148,9 @@ export default function InventoryPage({ lockedTab = null }) {
       const first = rows[0];
       const oldFirst = Number(first.actual_bal ?? 0);
       if (oldFirst === next) return { ok: true, affected: 0, unchanged: true };
+      first.current_bal = curOf(first);
       first.actual_bal = next;
-      first.loss = next - curOf(first);
+      first.loss = next - first.current_bal;
       changed.push(first);
       ledger.push({ date: day, field: "actual_bal", old: oldFirst, neu: next });
 

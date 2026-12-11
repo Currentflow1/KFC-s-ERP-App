@@ -14,8 +14,9 @@ import {
 // ─── Tab config (mirrors InventoryPage) ──────────────────────────────────────
 // outCol:    column that holds outgoing stock. Finished Products call it
 //            "load_bal"; the other tabs still use "outgoing_bal".
-// hasReturn: Finished Products also have a "return_bal" column. Returns put
-//            stock back, so they add to the balance like incoming does.
+// hasReturn: Finished Products also have a "return_bal" column. Returns are
+//            TRACKED ONLY — they do NOT enter current_bal.
+//            current_bal = (beg_bal + incoming_bal) - outgoing/load
 const TAB_CONFIG = {
   raw: {
     inv:        "raw_materials_inventory",
@@ -133,6 +134,12 @@ function warehouseStyle(name) {
   return hash % 2 === 0
     ? "bg-blue-100 text-black border border-blue-200"
     : "bg-green-100 text-black border border-green-200";
+}
+
+// Signed S/O formatting: negative = shortage (red), positive = surplus (green).
+function soText(v) {
+  if (v > 0) return `+${v}`;
+  return String(v);
 }
 
 // `historyDate` (YYYY-MM-DD) is set when a PAST date is open on the page. In
@@ -306,6 +313,7 @@ export default function ManipulatePanel({
   // a write, or they get counted twice (see the long note in applyChange).
   // Raw + Packaging keep using sanitizeInventoryRow. Finished Products have
   // load_bal / return_bal, so the overlay is stripped here directly.
+  // current = (beg + incoming) - outgoing/load. Return is not included.
   function storedBalancesFromItem() {
     if (!hasReturn) {
       const raw = sanitizeInventoryRow(item);
@@ -321,7 +329,7 @@ export default function ManipulatePanel({
     const incoming = Number(item.incoming_bal ?? 0) - pendingIn;
     const outgoing = Number(item[outCol] ?? 0)       - pendingOut;
     const returned = Number(item.return_bal ?? 0)    - pendingReturn;
-    return { beg, incoming, outgoing, returned, current: beg + incoming + returned - outgoing };
+    return { beg, incoming, outgoing, returned, current: beg + incoming - outgoing };
   }
 
   // ── Validation ────────────────────────────────────────────────────────────
@@ -419,9 +427,11 @@ export default function ManipulatePanel({
       if (mode === "out")    outgoing += q;
       if (mode === "return") returned += q;
 
-      const current_bal = beg + incoming + returned - outgoing;
+      // Return is tracked only — NOT part of current_bal.
+      const current_bal = beg + incoming - outgoing;
       const actual_bal  = existing_actual ?? current_bal;
-      const loss        = existing_actual != null ? Math.max(0, current_bal - existing_actual) : 0;
+      // Signed S/O: actual - current (negative = shortage, positive = surplus).
+      const loss        = existing_actual != null ? existing_actual - current_bal : 0;
 
       const invPayload = {
         id: item.id, name: item.name,
@@ -482,7 +492,9 @@ export default function ManipulatePanel({
         incoming_bal = Number(data.incoming_bal  ?? 0);
         outgoing_bal = Number(data[outCol]       ?? 0);
         return_bal   = hasReturn ? Number(data.return_bal ?? 0) : 0;
-        current_bal  = Number(data.current_bal   ?? 0);
+        // Recompute from the components (Return is not part of current) so an
+        // older stored current_bal that included Return can't leak in.
+        current_bal  = beg_bal + incoming_bal - outgoing_bal;
       } else {
         // Same reasoning as applyChange()'s offline branch above: `item`'s
         // balance fields are display-merged with still-pending transaction
@@ -498,7 +510,8 @@ export default function ManipulatePanel({
         current_bal  = stored.current;
       }
 
-      const loss       = Math.max(0, current_bal - a);
+      // Signed S/O: actual - current (negative = shortage, positive = surplus).
+      const loss       = a - current_bal;
       const invPayload = {
         id: item.id, name: item.name,
         beg_bal, incoming_bal, [outCol]: outgoing_bal,
@@ -546,7 +559,9 @@ export default function ManipulatePanel({
     onClose?.();
   }
 
-  const lossPreview = actual !== "" ? Math.max(0, displayedCurrent - Number(actual)) : null;
+  // Signed S/O preview: actual - current.
+  const soPreview = actual !== "" ? Number(actual) - displayedCurrent : null;
+  const itemSO    = Number(item.loss ?? 0);
 
   // ── Loading ───────────────────────────────────────────────────────────────
 
@@ -695,9 +710,11 @@ export default function ManipulatePanel({
           <div className="text-black mb-0.5">Actual</div>
           <div className="font-semibold text-black">{Number(item.actual_bal ?? 0)}</div>
         </div>
-        <div className="bg-red-50 rounded p-2">
-          <div className="text-red-600 mb-0.5">Loss</div>
-          <div className="font-semibold text-red-600">{Number(item.loss ?? 0)}</div>
+        <div className={`rounded p-2 ${itemSO < 0 ? "bg-red-50" : itemSO > 0 ? "bg-green-50" : "bg-gray-50"}`}>
+          <div className={`mb-0.5 ${itemSO < 0 ? "text-red-600" : itemSO > 0 ? "text-green-700" : "text-black"}`}>S/O</div>
+          <div className={`font-semibold ${itemSO < 0 ? "text-red-600" : itemSO > 0 ? "text-green-700" : "text-black"}`}>
+            {soText(itemSO)}
+          </div>
         </div>
       </div>
 
@@ -706,7 +723,7 @@ export default function ManipulatePanel({
         <div className="mb-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
           <div className="font-semibold mb-0.5">Pending orders (not yet closed)</div>
           {pendingIn     > 0 && <div>↓ Incoming: +{pendingIn}</div>}
-          {pendingReturn > 0 && <div>↩ Return: +{pendingReturn}</div>}
+          {pendingReturn > 0 && <div>↩ Return: {pendingReturn} (tracked only, not in Current)</div>}
           {pendingOut    > 0 && <div>↑ {outLabel}: −{pendingOut}</div>}
         </div>
       )}
@@ -815,6 +832,12 @@ export default function ManipulatePanel({
             />
           </div>
 
+          {isReturn && (
+            <p className="text-[11px] text-gray-600">
+              Returns are tracked only. They do not change the Current balance.
+            </p>
+          )}
+
           {txError && <p className="text-xs text-red-600">{txError}</p>}
 
           <button
@@ -853,9 +876,10 @@ export default function ManipulatePanel({
           />
         </div>
 
-        {lossPreview !== null && (
-          <p className={`text-xs ${lossPreview > 0 ? "text-red-600" : "text-green-700"}`}>
-            Loss preview: {lossPreview}{lossPreview === 0 ? " (no loss)" : ""}
+        {soPreview !== null && (
+          <p className={`text-xs ${soPreview < 0 ? "text-red-600" : soPreview > 0 ? "text-green-700" : "text-black"}`}>
+            S/O preview: {soText(soPreview)}
+            {soPreview === 0 ? " (no discrepancy)" : soPreview < 0 ? " (shortage)" : " (surplus)"}
           </p>
         )}
 
